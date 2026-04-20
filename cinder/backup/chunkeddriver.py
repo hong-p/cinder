@@ -524,6 +524,17 @@ class ChunkedBackupDriver(driver.BackupDriver, metaclass=abc.ABCMeta):
                     'block size for creating hash.')
             raise exception.InvalidBackup(reason=err)
 
+        # CBT path: incremental backup using RBD diff_iterate.
+        # Falls back to SHA256 on any failure.
+        if backup.parent_id and self._file_is_rbd(volume_file):
+            try:
+                return self._backup_with_cbt(backup, volume_file,
+                                             backup_metadata)
+            except Exception:
+                LOG.warning('CBT backup failed for %s, falling back to '
+                            'SHA256.', backup.id, exc_info=True)
+                volume_file.seek(0)
+
         # Read the shafile of the parent backup if backup['parent_id']
         # is given.
         parent_backup_shafile = None
@@ -665,6 +676,121 @@ class ChunkedBackupDriver(driver.BackupDriver, metaclass=abc.ABCMeta):
                     self.delete_backup(backup)
 
         self._finalize_backup(backup, container, object_meta, object_sha256)
+
+        # After any successful backup on an RBD volume, create a CBT
+        # snapshot so the next incremental backup can use diff_iterate
+        # instead of SHA256 scanning.
+        if self._file_is_rbd(volume_file):
+            try:
+                self._create_and_save_cbt_snapshot(backup, volume_file)
+            except Exception:
+                LOG.warning('Failed to create CBT snapshot for backup %s; '
+                            'next incremental will use SHA256.', backup.id,
+                            exc_info=True)
+
+    @staticmethod
+    def _file_is_rbd(volume_file) -> bool:
+        """Return True if volume_file is backed by a Ceph RBD image."""
+        return hasattr(volume_file, 'rbd_image')
+
+    def _get_cbt_reference_point(self, parent_backup):
+        """Return the CBT snapshot name stored in parent backup metadata.
+
+        Returns None when no CBT metadata exists, triggering SHA256 fallback.
+        """
+        try:
+            metadata = self._read_metadata(parent_backup)
+            return metadata.get('cbt_snap_name')
+        except Exception:
+            LOG.warning('Could not read CBT metadata from parent backup %s.',
+                        parent_backup.id, exc_info=True)
+            return None
+
+    def _save_cbt_metadata(self, backup, snap_name) -> None:
+        """Append cbt_snap_name to the backup's already-written metadata."""
+        container = backup['container']
+        metadata = self._read_metadata(backup)
+        metadata['cbt_snap_name'] = snap_name
+        metadata_json = json.dumps(metadata, sort_keys=True, indent=2)
+        filename = self._metadata_filename(backup)
+        with self._get_object_writer(container, filename) as writer:
+            writer.write(metadata_json.encode('utf-8'))
+        LOG.debug('Saved CBT snapshot name %s for backup %s.',
+                  snap_name, backup.id)
+
+    def _create_and_save_cbt_snapshot(self, backup, volume_file) -> None:
+        """Create an RBD snapshot and record its name in backup metadata."""
+        snap_name = 'cinder-backup-cbt-%s' % backup.id
+        volume_file.rbd_image.create_snap(snap_name)
+        LOG.debug('Created CBT snapshot %s for backup %s.',
+                  snap_name, backup.id)
+        self._save_cbt_metadata(backup, snap_name)
+
+    def _backup_with_cbt(self, backup, volume_file, backup_metadata) -> None:
+        """Incremental backup using RBD diff_iterate (CBT).
+
+        Reads only extents changed since the parent backup's CBT snapshot,
+        then rotates the snapshot: creates a new one, deletes the old one,
+        and records the new name in metadata.
+
+        Raises on any error so the caller can fall back to SHA256.
+        """
+        parent_backup = objects.Backup.get_by_id(self.context,
+                                                 backup.parent_id)
+        if backup.size > parent_backup.size:
+            raise exception.InvalidBackup(
+                reason=_('Volume size increased since the last '
+                         'backup. Do a full backup.'))
+
+        snap_name = self._get_cbt_reference_point(parent_backup)
+        if snap_name is None:
+            raise exception.BackupOperationError(
+                _('No CBT reference snapshot found in parent backup %s.')
+                % parent_backup.id)
+
+        (object_meta, object_sha256, extra_metadata, container,
+         volume_size_bytes) = self._prepare_backup(backup)
+
+        # Collect changed extents via diff_iterate.
+        rbd_image = volume_file.rbd_image
+        extents = []
+
+        def _cbt_cb(offset, length, exists):
+            if exists:
+                extents.append((offset, length))
+
+        rbd_image.diff_iterate(0, rbd_image.size(), snap_name, _cbt_cb)
+        LOG.debug('CBT: %(n)d changed extents for backup %(id)s.',
+                  {'n': len(extents), 'id': backup.id})
+
+        # Upload only the changed extents.
+        for offset, length in extents:
+            volume_file.seek(offset)
+            data = volume_file.read(length)
+            self._backup_chunk(backup, container, data, offset,
+                               object_meta, extra_metadata)
+
+        self._send_progress_end(self.context, backup, object_meta)
+
+        if backup_metadata:
+            try:
+                self._backup_metadata(backup, object_meta)
+            except Exception:
+                with excutils.save_and_reraise_exception():
+                    LOG.exception('Backup volume metadata failed.')
+                    self.delete_backup(backup)
+
+        self._finalize_backup(backup, container, object_meta, object_sha256)
+
+        # Rotate CBT snapshot: new one first, then delete old.
+        new_snap = 'cinder-backup-cbt-%s' % backup.id
+        rbd_image.create_snap(new_snap)
+        try:
+            rbd_image.remove_snap(snap_name)
+        except Exception:
+            LOG.warning('Failed to remove old CBT snapshot %s.', snap_name,
+                        exc_info=True)
+        self._save_cbt_metadata(backup, new_snap)
 
     def _restore_v1(self, backup, volume_id, metadata, volume_file,
                     volume_is_new, requested_backup):

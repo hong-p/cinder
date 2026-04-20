@@ -281,6 +281,27 @@ class RADOSClient(object):
         return int(features)
 
 
+class RBDImageIOWrapper:
+    """Wraps an rbd.Image providing CBT helpers for backup operations."""
+
+    def __init__(self, rbd_image: 'rbd.Image') -> None:
+        self._rbd_image = rbd_image
+
+    def get_cbt_extents(
+        self, from_snap: str
+    ) -> list[tuple[int, int]]:
+        """Return (offset, length) list of extents changed since from_snap."""
+        extents: list[tuple[int, int]] = []
+
+        def _cb(offset: int, length: int, exists: bool) -> None:
+            if exists:
+                extents.append((offset, length))
+
+        self._rbd_image.diff_iterate(
+            0, self._rbd_image.size(), from_snap, _cb)
+        return extents
+
+
 @interface.volumedriver
 class RBDDriver(driver.CloneableImageVD, driver.MigrateVD,
                 driver.ManageableVD, driver.ManageableSnapshotsVD,
@@ -1580,6 +1601,24 @@ class RBDDriver(driver.CloneableImageVD, driver.MigrateVD,
         except self.rbd.ImageNotFound:
             LOG.info("Snapshot %s does not exist in backend.",
                      snap_name)
+
+    def create_cbt_snapshot(self, volume_name: str, snap_name: str) -> None:
+        """Create an unprotected snapshot for CBT backup tracking."""
+        LOG.debug('Creating CBT snapshot %(snap)s on %(vol)s.',
+                  {'snap': snap_name, 'vol': volume_name})
+        with RBDVolumeProxy(self, volume_name) as volume:
+            volume.create_snap(snap_name)
+
+    def delete_cbt_snapshot(self, volume_name: str, snap_name: str) -> None:
+        """Delete a CBT snapshot, ignoring if already absent."""
+        LOG.debug('Deleting CBT snapshot %(snap)s on %(vol)s.',
+                  {'snap': snap_name, 'vol': volume_name})
+        try:
+            with RBDVolumeProxy(self, volume_name) as volume:
+                volume.remove_snap(snap_name)
+        except self.rbd.ImageNotFound:
+            LOG.warning('CBT snapshot %s not found, skipping deletion.',
+                        snap_name)
 
     def snapshot_revert_use_temp_snapshot(self) -> bool:
         """Disable the use of a temporary snapshot on revert."""
