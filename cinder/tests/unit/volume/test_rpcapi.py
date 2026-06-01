@@ -690,3 +690,36 @@ class VolumeRPCAPITestCase(test.RPCAPITestCase):
                                        'disk_format': 'fake_format'},
                            image_snap='fake_snap',
                            version=version)
+
+    def test_supports_cbt(self):
+        self._test_rpc_api('supports_cbt', rpc_method='call',
+                           server=self.fake_volume_obj.host,
+                           volume=self.fake_volume_obj,
+                           retval=True,
+                           version='3.21')
+
+    def test_get_cbt_extents(self):
+        self._test_rpc_api(
+            'get_cbt_extents', rpc_method='call',
+            server=self.fake_volume_obj.host,
+            volume=self.fake_volume_obj,
+            from_snapshot='snap-old',
+            to_snapshot='snap-new',
+            retval=[{'offset': 0, 'length': 4096, 'exists': True}],
+            version='3.21')
+
+    def test_create_cbt_snapshot(self):
+        self._test_rpc_api('create_cbt_snapshot', rpc_method='call',
+                           server=self.fake_volume_obj.host,
+                           volume=self.fake_volume_obj,
+                           snapshot='snap-new',
+                           retval='snap-new',
+                           version='3.21')
+
+    def test_delete_cbt_snapshot(self):
+        self._test_rpc_api('delete_cbt_snapshot', rpc_method='call',
+                           server=self.fake_volume_obj.host,
+                           volume=self.fake_volume_obj,
+                           snapshot='snap-old',
+                           retval=None,
+                           version='3.21')

@@ -386,6 +386,80 @@ class VolumeActionsController(wsgi.Controller):
         except exception.InvalidVolume as error:
             raise webob.exc.HTTPBadRequest(explanation=error.msg)
 
+    @staticmethod
+    def _window_changed_blocks(extents, offset, length, marker, limit):
+        """Apply optional byte window + marker/limit pagination to extents."""
+        result = extents
+        if offset is not None or length is not None:
+            start = offset or 0
+            end = (start + length) if length is not None else None
+            windowed = []
+            for extent in result:
+                e_start = extent['offset']
+                e_end = e_start + extent['length']
+                if e_end <= start or (end is not None and e_start >= end):
+                    continue
+                new_start = max(e_start, start)
+                new_end = min(e_end, end) if end is not None else e_end
+                windowed.append({'offset': new_start,
+                                 'length': new_end - new_start,
+                                 'exists': extent['exists']})
+            result = windowed
+
+        result = sorted(result, key=lambda e: e['offset'])
+        if marker is not None:
+            result = [e for e in result if e['offset'] >= marker]
+
+        next_marker = None
+        if limit is not None and len(result) > limit:
+            result = result[:limit]
+            last = result[-1]
+            next_marker = last['offset'] + last['length']
+        return result, next_marker
+
+    @wsgi.Controller.api_version(mv.LIST_CHANGED_BLOCKS)
+    @wsgi.action('os-list_changed_blocks')
+    @validation.schema(schema.list_changed_blocks, mv.LIST_CHANGED_BLOCKS)
+    def _list_changed_blocks(self, req, id, body):
+        """Return changed block extents between two of the volume's snapshots.
+
+        Lets external backup tooling query a backend's Changed Block Tracking
+        (CBT) information directly, using the same driver capability that
+        cinder-backup uses for incremental backups.
+        """
+        context = req.environ['cinder.context']
+        # Not found exception will be handled at the wsgi level.
+        volume = self.volume_api.get(context, id)
+        context.authorize(policy.LIST_CHANGED_BLOCKS_POLICY,
+                          target_obj=volume)
+
+        params = body['os-list_changed_blocks']
+        base_id = params.get('base_snapshot_id')
+        target_id = params['target_snapshot_id']
+
+        base_snapshot = (self.volume_api.get_snapshot(context, base_id)
+                         if base_id else None)
+        target_snapshot = self.volume_api.get_snapshot(context, target_id)
+
+        try:
+            extents = self.volume_api.get_changed_blocks(
+                context, volume, base_snapshot, target_snapshot)
+        except exception.InvalidSnapshot as error:
+            raise webob.exc.HTTPBadRequest(explanation=error.msg)
+
+        if extents is None:
+            msg = _("Changed block information is not available for this "
+                    "volume; the backend may not support Changed Block "
+                    "Tracking, or the requested snapshots cannot be "
+                    "compared.")
+            raise webob.exc.HTTPConflict(explanation=msg)
+
+        changed_blocks, next_marker = self._window_changed_blocks(
+            extents, params.get('offset'), params.get('length'),
+            params.get('marker'), params.get('limit'))
+        return {'changed_blocks': changed_blocks,
+                'changed_blocks_next_marker': next_marker}
+
 
 class Volume_actions(extensions.ExtensionDescriptor):
     """Enable volume actions."""

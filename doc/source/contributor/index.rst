@@ -98,6 +98,7 @@ Background Concepts for Cinder
    threading
    i18n
    rpc
+   cbt-backup-driver-guide
 
 Other Resources
 ---------------

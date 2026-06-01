@@ -81,6 +81,7 @@ from cinder import quota
 from cinder import utils
 from cinder import volume as cinder_volume
 from cinder.volume import configuration as config
+from cinder.volume import driver
 from cinder.volume.flows.manager import create_volume
 from cinder.volume.flows.manager import manage_existing
 from cinder.volume.flows.manager import manage_existing_snapshot
@@ -5433,3 +5434,67 @@ class VolumeManager(manager.CleanableManager,
                         resource_uuid=volume.id,
                         detail=
                         message_field.Detail.IMAGE_FORMAT_UNACCEPTABLE)
+
+    def supports_cbt(self, context, volume):
+        """Return True if the volume driver implements get_cbt_extents().
+
+        Called by the backup manager via RPC before attempting a CBT
+        incremental backup.  The default ``BaseVD.get_cbt_extents`` stub
+        always returns ``None``; we therefore consider CBT supported only
+        when the running driver class overrides it.
+        """
+        method = getattr(self.driver, 'get_cbt_extents', None)
+        if method is None or not callable(method):
+            return False
+        return (type(self.driver).get_cbt_extents is not
+                driver.BaseVD.get_cbt_extents)
+
+    def get_cbt_extents(self, context, volume, from_snapshot, to_snapshot):
+        """Delegate get_cbt_extents() to the volume driver via RPC.
+
+        Returns ``None`` on any driver failure so the backup manager always
+        receives a clean fallback signal regardless of what the driver
+        raises.
+        """
+        try:
+            return self.driver.get_cbt_extents(volume, from_snapshot,
+                                               to_snapshot)
+        except Exception as e:
+            LOG.warning('get_cbt_extents failed for volume %(vol)s, backup '
+                        'will fall back to full scan: %(err)s',
+                        {'vol': volume['id'], 'err': e})
+            return None
+
+    def create_cbt_snapshot(self, context, volume, snapshot):
+        """Delegate create_cbt_snapshot() to the volume driver via RPC.
+
+        Returns ``None`` on any driver failure so the backup manager treats
+        the bootstrap as best-effort and simply proceeds with a plain full
+        backup when no reference point can be established.
+        """
+        try:
+            return self.driver.create_cbt_snapshot(volume, snapshot)
+        except Exception as e:
+            LOG.warning('create_cbt_snapshot failed for volume %(vol)s, '
+                        'backup will not record a CBT reference point: '
+                        '%(err)s',
+                        {'vol': volume['id'], 'err': e})
+            return None
+
+    def delete_cbt_snapshot(self, context, volume, snapshot):
+        """Delegate delete_cbt_snapshot() to the volume driver via RPC.
+
+        Best-effort; driver failures are logged and swallowed so that
+        leaking a superseded reference snapshot never fails a backup.
+        """
+        try:
+            self.driver.delete_cbt_snapshot(volume, snapshot)
+        except Exception as e:
+            LOG.warning('delete_cbt_snapshot failed for volume %(vol)s, '
+                        'reference snapshot %(snap)s may be leaked: %(err)s',
+                        {'vol': volume['id'], 'snap': snapshot, 'err': e})
+
+    @periodic_task.periodic_task(spacing=60, run_immediately=True)
+    def _thread_info(self, _context) -> None:
+        LOG.debug("thread count: %s", threading.active_count())
+        LOG.debug("thread info: %s", threading.enumerate())

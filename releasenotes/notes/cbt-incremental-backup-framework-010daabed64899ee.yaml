@@ -1,0 +1,36 @@
+---
+features:
+  - |
+    Added a Changed Block Tracking (CBT) framework for incremental backups
+    using chunked backup drivers (Swift, S3, Google, etc.).  Volume drivers
+    that override the new ``BaseVD.get_cbt_extents`` method advertise CBT
+    support over RPC; when an incremental backup has a usable parent
+    reference point the backup manager queries the driver for the changed
+    extents and instructs the chunked backup driver to ship only those
+    extents instead of scanning and SHA256-hashing the entire volume.  The
+    framework falls back transparently to the existing full-scan
+    incremental path whenever CBT is unsupported, fails, or has no
+    reference point recorded on the parent backup, so existing deployments
+    are unaffected.  If a CBT reference point becomes unavailable (for
+    example a backend snapshot deleted out-of-band), the next backup
+    automatically re-establishes a fresh reference point with a one-off
+    full scan and the chain resumes incremental CBT backups thereafter.
+  - |
+    Added a ``os-list_changed_blocks`` volume action (REST API microversion
+    ``3.72``) that returns the changed block extents between two of a
+    volume's snapshots using the backend's Changed Block Tracking (CBT)
+    support.  This exposes the same capability that cinder-backup uses
+    internally so that external backup tools can query changed blocks
+    directly.  The caller supplies an existing ``target_snapshot_id`` and an
+    optional ``base_snapshot_id`` (omit it for a full enumeration of
+    allocated blocks), plus optional ``offset``/``length`` byte windowing and
+    ``marker``/``limit`` pagination.  Backends that do not support CBT, or
+    snapshots that cannot be compared, result in an HTTP 409 response.
+upgrade:
+  - |
+    The ``cinder-volume`` RPC API has been bumped to version ``3.21`` to
+    add ``supports_cbt``, ``get_cbt_extents``, ``create_cbt_snapshot`` and
+    ``delete_cbt_snapshot`` methods used by the new Changed Block Tracking
+    incremental backup framework.  As with any RPC version bump,
+    ``cinder-volume`` services should be upgraded before ``cinder-backup``
+    services.

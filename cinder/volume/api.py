@@ -719,6 +719,47 @@ class API(base.Base):
         LOG.info("Volume retrieved successfully.", resource=volume)
         return volume
 
+    def get_changed_blocks(self, context, volume, base_snapshot,
+                           target_snapshot):
+        """Return the changed-block extents between two volume snapshots.
+
+        Uses the backend's Changed Block Tracking (CBT) support via the same
+        ``get_cbt_extents`` driver method that cinder-backup uses internally.
+        The two snapshots must already exist and belong to ``volume``;
+        ``base_snapshot`` may be ``None`` to enumerate all allocated blocks of
+        ``target_snapshot`` (a full diff).
+
+        Returns the list of ``{offset, length, exists}`` extents, or ``None``
+        if the backend does not support CBT or the diff could not be computed
+        (the caller should surface this as a 409).
+        """
+        for snapshot in (base_snapshot, target_snapshot):
+            if snapshot is None:
+                continue
+            if snapshot.volume_id != volume.id:
+                raise exception.InvalidSnapshot(
+                    reason=_("Snapshot %(snap)s is not a snapshot of volume "
+                             "%(vol)s.") % {'snap': snapshot.id,
+                                            'vol': volume.id})
+            if snapshot.status != fields.SnapshotStatus.AVAILABLE:
+                raise exception.InvalidSnapshot(
+                    reason=_("Snapshot %(snap)s must be available to compute "
+                             "changed blocks (current status: %(status)s).")
+                    % {'snap': snapshot.id, 'status': snapshot.status})
+
+        if not self.volume_rpcapi.supports_cbt(context, volume):
+            LOG.info("Changed block tracking is not supported by the backend "
+                     "for volume %s.", volume.id)
+            return None
+
+        from_snapshot = base_snapshot.provider_id if base_snapshot else None
+        extents = self.volume_rpcapi.get_cbt_extents(
+            context, volume, from_snapshot, target_snapshot.provider_id)
+        if extents is None:
+            LOG.info("Changed block information is unavailable for volume "
+                     "%s.", volume.id)
+        return extents
+
     def get_all_snapshots(
             self,
             context: context.RequestContext,

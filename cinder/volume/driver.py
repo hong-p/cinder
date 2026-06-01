@@ -1575,6 +1575,82 @@ class BaseVD(object, metaclass=abc.ABCMeta):
         """
         return (False, None)
 
+    def get_cbt_extents(self, volume, from_snapshot, to_snapshot):
+        """Return changed block extents between two snapshots of a volume.
+
+        Storage backends that support Changed Block Tracking should override
+        this method.  It is the method whose presence advertises CBT support,
+        and it has two callers: the backup manager (incremental backups) and
+        the ``volumes/changed_blocks`` REST API (so external backup tools can
+        query changed blocks directly).
+
+        This call is **side-effect-free**: both ``from_snapshot`` and
+        ``to_snapshot`` are expected to **already exist**.  Reference-point
+        snapshots are created and destroyed via :meth:`create_cbt_snapshot`
+        and :meth:`delete_cbt_snapshot`, not here.
+
+        Implementations are responsible for:
+
+        - Querying the backend's CBT API between ``from_snapshot`` and
+          ``to_snapshot`` (without creating either).
+        - Consolidating adjacent extents of the same type before returning,
+          to bound the size of the list when serialised over Oslo RPC.
+        - Returning ``None`` on any failure (e.g. a missing snapshot) rather
+          than raising, and never a partial/guessed diff.
+
+        Returning ``None`` is the agreed signal that CBT is unsupported or
+        unavailable; the backup manager treats it as a graceful fallback to
+        the existing full-scan SHA256 incremental backup path.
+
+        :param volume:        Cinder volume dict.
+        :param from_snapshot: Identifier of the baseline (older) snapshot, or
+                              ``None`` to enumerate all allocated blocks of
+                              ``to_snapshot`` (a full diff, used by the API
+                              for an initial copy).
+        :param to_snapshot:   Identifier of the new snapshot to compare.
+        :returns: List of dicts, each with keys ``offset`` (int byte offset
+                  from the start of the volume), ``length`` (int byte length
+                  of the changed extent) and ``exists`` (bool, ``True`` if
+                  the extent contains data, ``False`` if it is zero or
+                  unwritten).  Returns ``None`` if CBT is unsupported or
+                  fails.
+        """
+        return None
+
+    def create_cbt_snapshot(self, volume, snapshot):
+        """Create an initial CBT reference snapshot for ``volume``.
+
+        Used to bootstrap Changed Block Tracking on a *full* backup: it
+        establishes the reference point that the next incremental backup
+        diffs against via :meth:`get_cbt_extents`.  Storage backends that
+        support CBT should override this and create a backend snapshot
+        identified by ``snapshot``.
+
+        Implementations must return ``None`` on any failure rather than
+        raising; ``None`` is the agreed signal that no reference point could
+        be established, in which case the backup proceeds as a plain full
+        backup with no CBT metadata recorded.
+
+        :param volume:   Cinder volume dict.
+        :param snapshot: Identifier of the reference snapshot to create.
+        :returns: The reference snapshot identifier (normally ``snapshot``)
+                  on success, or ``None`` if CBT is unsupported or fails.
+        """
+        return None
+
+    def delete_cbt_snapshot(self, volume, snapshot):
+        """Delete a CBT reference snapshot previously created for ``volume``.
+
+        Called best-effort once a reference snapshot has been superseded by
+        a newer one or when its owning backup is removed.  Implementations
+        should treat an already-absent snapshot as success and must not
+        raise for the missing-snapshot case.
+
+        :param volume:   Cinder volume dict.
+        :param snapshot: Identifier of the reference snapshot to delete.
+        """
+        return None
+
     def manage_existing(self, volume, existing_ref):
         """Manage exiting stub.
 
