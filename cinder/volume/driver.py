@@ -1604,6 +1604,125 @@ class BaseVD(object, metaclass=abc.ABCMeta):
         """
         return (False, None)
 
+    def get_cbt_extents(self, volume, from_snapshot, to_snapshot,
+                        offset=None, length=None, marker=None, limit=None):
+        """Return changed block extents between two snapshots of a volume.
+
+        Storage backends that support Changed Block Tracking should override
+        this method.  A backend counts as CBT-capable only when it overrides
+        all three of ``create_cbt_snapshot``, ``get_cbt_extents`` and
+        ``delete_cbt_snapshot`` (see ``VolumeManager.supports_cbt``).  This
+        method has two callers: the backup manager (incremental backups) and
+        the ``os-list_changed_blocks`` volume action (so external backup tools
+        can query changed blocks directly).
+
+        This call is **side-effect-free**: both ``from_snapshot`` and
+        ``to_snapshot`` are expected to **already exist**.  Reference-point
+        snapshots are created and destroyed via :meth:`create_cbt_snapshot`
+        and :meth:`delete_cbt_snapshot`, not here.
+
+        ``from_snapshot`` and ``to_snapshot`` are **backend snapshot
+        identifiers**, in the same form the driver uses elsewhere: what
+        :meth:`create_cbt_snapshot` returns for a backup reference point, or
+        an ordinary snapshot's ``provider_id`` for the changed-blocks API.
+        A driver must resolve both callers' identifiers the same way, and
+        should set ``provider_id`` on its snapshots so the API can pass one.
+
+        Implementations are responsible for:
+
+        - Querying the backend's CBT API between ``from_snapshot`` and
+          ``to_snapshot`` (without creating either).
+        - Consolidating adjacent extents of the same type before returning,
+          to bound the size of the list when serialised over Oslo RPC.
+        - Honouring the ``offset``/``length``/``marker``/``limit`` window
+          (see below) by passing the raw extents through
+          :func:`cinder.volume.volume_utils.window_cbt_page` and returning
+          its result, so that only the requested page -- not the whole
+          diff -- crosses Oslo RPC.  Backends whose native diff API accepts
+          a byte range (e.g. Ceph ``diff_iterate``) may additionally push
+          ``offset``/``length`` down to that call to avoid scanning the
+          whole volume, but must still apply the helper for exact clipping,
+          ``marker`` handling and the page bound.
+        - Returning ``None`` on any failure (e.g. a missing/None snapshot
+          identifier) rather than raising, and never a partial/guessed diff.
+
+        Returning ``None`` is the agreed signal that CBT is unsupported or
+        unavailable; the backup manager treats it as a graceful fallback to
+        the existing full-scan SHA256 incremental backup path.
+
+        :param volume:        Cinder volume dict.
+        :param from_snapshot: Backend identifier of the baseline (older)
+                              snapshot, or ``None`` to enumerate all
+                              allocated blocks of ``to_snapshot`` (the
+                              allocation map, for a sparse full backup).
+        :param to_snapshot:   Backend identifier of the newer snapshot to
+                              compare.
+        :param offset:        Optional start of a byte window of the volume
+                              to restrict the result to; combined with
+                              ``length`` to clip extents to a region of
+                              interest.
+        :param length:        Optional length in bytes of the byte window
+                              beginning at ``offset``.
+        :param marker:        Optional byte offset to resume a paginated
+                              query at; only extents starting at or after it
+                              are returned.
+        :param limit:         Optional maximum number of extents to return
+                              for this page.  The framework detects whether
+                              further pages remain, so drivers should apply
+                              this via
+                              :func:`cinder.volume.volume_utils.window_cbt_page`
+                              rather than truncating themselves.
+        :returns: List of dicts, each with keys ``offset`` (int byte offset
+                  from the start of the volume), ``length`` (int byte length
+                  of the extent) and ``exists`` (bool): ``True`` if the
+                  extent must be backed up -- allocated or changed,
+                  *including a change from data to zero* -- and ``False`` if
+                  it is unallocated/sparse and may be skipped.  Returns
+                  ``None`` if CBT is unsupported or fails.
+        """
+        return None
+
+    def create_cbt_snapshot(self, volume, snapshot):
+        """Create an initial CBT reference snapshot for ``volume``.
+
+        Used to bootstrap Changed Block Tracking on a *full* backup: it
+        establishes the reference point that the next incremental backup
+        diffs against via :meth:`get_cbt_extents`.  Storage backends that
+        support CBT should override this and create a backend snapshot.
+
+        ``snapshot`` is a name hint from the backup manager; the driver may
+        name the backend snapshot however it likes and **returns the backend
+        identifier** it will accept back in :meth:`get_cbt_extents` /
+        :meth:`delete_cbt_snapshot`.  This is the same identifier form an
+        ordinary snapshot exposes via ``provider_id``, so the two callers of
+        :meth:`get_cbt_extents` agree.
+
+        Implementations must return ``None`` on any failure rather than
+        raising; ``None`` is the agreed signal that no reference point could
+        be established, in which case the backup proceeds as a plain full
+        backup with no CBT metadata recorded.
+
+        :param volume:   Cinder volume dict.
+        :param snapshot: Name hint for the reference snapshot to create.
+        :returns: The backend reference-snapshot identifier on success, or
+                  ``None`` if CBT is unsupported or fails.
+        """
+        return None
+
+    def delete_cbt_snapshot(self, volume, snapshot):
+        """Delete a CBT reference snapshot previously created for ``volume``.
+
+        Called best-effort once a reference snapshot has been superseded by
+        a newer one or when its owning backup is removed.  Implementations
+        should treat an already-absent snapshot as success and must not
+        raise for the missing-snapshot case.
+
+        :param volume:   Cinder volume dict.
+        :param snapshot: Backend identifier returned by
+                         :meth:`create_cbt_snapshot`.
+        """
+        return None
+
     def manage_existing(self, volume, existing_ref):
         """Manage exiting stub.
 

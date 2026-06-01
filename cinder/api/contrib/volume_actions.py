@@ -390,6 +390,65 @@ class VolumeActionsController(wsgi.Controller):
         except exception.InvalidVolume as error:
             raise webob.exc.HTTPBadRequest(explanation=error.msg)
 
+    @staticmethod
+    def _window_changed_blocks(extents, offset, length, marker, limit):
+        """Apply the byte window + marker/limit pagination to extents.
+
+        The window is normally applied by the driver (so only a page crosses
+        Oslo RPC); this re-applies it as an idempotent safety net -- a driver
+        that ignores the window still yields a correctly paginated result --
+        and computes the ``next_marker`` for the response.
+        """
+        return volume_utils.apply_cbt_window(extents, offset, length,
+                                             marker, limit)
+
+    @wsgi.Controller.api_version(mv.LIST_CHANGED_BLOCKS)
+    @wsgi.action('os-list_changed_blocks')
+    @validation.schema(schema.list_changed_blocks, mv.LIST_CHANGED_BLOCKS)
+    def _list_changed_blocks(self, req, id, body):
+        """Return changed block extents between two of the volume's snapshots.
+
+        Lets external backup tooling query a backend's Changed Block Tracking
+        (CBT) information directly, using the same driver capability that
+        cinder-backup uses for incremental backups.
+        """
+        context = req.environ['cinder.context']
+        # Not found exception will be handled at the wsgi level.
+        volume = self.volume_api.get(context, id)
+        context.authorize(policy.LIST_CHANGED_BLOCKS_POLICY,
+                          target_obj=volume)
+
+        params = body['os-list_changed_blocks']
+        base_id = params.get('base_snapshot_id')
+        target_id = params['target_snapshot_id']
+        offset = params.get('offset')
+        length = params.get('length')
+        marker = params.get('marker')
+        limit = params.get('limit')
+
+        base_snapshot = (self.volume_api.get_snapshot(context, base_id)
+                         if base_id else None)
+        target_snapshot = self.volume_api.get_snapshot(context, target_id)
+
+        try:
+            extents = self.volume_api.get_changed_blocks(
+                context, volume, base_snapshot, target_snapshot,
+                offset=offset, length=length, marker=marker, limit=limit)
+        except exception.InvalidSnapshot as error:
+            raise webob.exc.HTTPBadRequest(explanation=error.msg)
+
+        if extents is None:
+            msg = _("Changed block information is not available for this "
+                    "volume; the backend may not support Changed Block "
+                    "Tracking, or the requested snapshots cannot be "
+                    "compared.")
+            raise webob.exc.HTTPConflict(explanation=msg)
+
+        changed_blocks, next_marker = self._window_changed_blocks(
+            extents, offset, length, marker, limit)
+        return {'changed_blocks': changed_blocks,
+                'changed_blocks_next_marker': next_marker}
+
 
 class Volume_actions(extensions.ExtensionDescriptor):
     """Enable volume actions."""

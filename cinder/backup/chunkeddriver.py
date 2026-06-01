@@ -271,7 +271,7 @@ class ChunkedBackupDriver(driver.BackupDriver, metaclass=abc.ABCMeta):
         return filename
 
     def _write_metadata(self, backup, volume_id, container, object_list,
-                        volume_meta, extra_metadata=None):
+                        volume_meta, extra_metadata=None, sparse=False):
         filename = self._metadata_filename(backup)
         LOG.debug('_write_metadata started, container name: %(container)s,'
                   ' metadata filename: %(filename)s.',
@@ -288,6 +288,11 @@ class ChunkedBackupDriver(driver.BackupDriver, metaclass=abc.ABCMeta):
         metadata['volume_meta'] = volume_meta
         if extra_metadata:
             metadata['extra_metadata'] = extra_metadata
+        if sparse:
+            # A sparse (CBT allocation-map) FULL backup: only allocated
+            # extents were stored.  Restore must zero-fill the holes when the
+            # destination volume may already hold data.
+            metadata['sparse'] = True
         metadata_json = json.dumps(metadata, sort_keys=True, indent=2)
         metadata_json = metadata_json.encode('utf-8')
         with self._get_object_writer(container, filename) as writer:
@@ -435,23 +440,36 @@ class ChunkedBackupDriver(driver.BackupDriver, metaclass=abc.ABCMeta):
                    })
         return algorithm, compressed_data
 
-    def _finalize_backup(self, backup, container, object_meta, object_sha256):
-        """Write the backup's metadata to the backup repository."""
+    def _finalize_backup(self, backup, container, object_meta, object_sha256,
+                         skip_sha256=False, sparse=False):
+        """Write the backup's metadata to the backup repository.
+
+        :param skip_sha256: When ``True``, do not produce the per-block
+            SHA256 file.  Used by the Changed Block Tracking incremental
+            path, where the backend's CBT API replaces the SHA-comparison
+            change-detection mechanism, so the file would only consume
+            object-store space without ever being read.
+        :param sparse: When ``True``, record that this is a sparse
+            (CBT allocation-map) FULL backup so restore zero-fills the holes
+            on a destination volume that may already hold data.
+        """
         object_list = object_meta['list']
         object_id = object_meta['id']
         volume_meta = object_meta['volume_meta']
-        sha256_list = object_sha256['sha256s']
         extra_metadata = object_meta.get('extra_metadata')
-        self._write_sha256file(backup,
-                               backup.volume_id,
-                               container,
-                               sha256_list)
+        if not skip_sha256:
+            sha256_list = object_sha256['sha256s']
+            self._write_sha256file(backup,
+                                   backup.volume_id,
+                                   container,
+                                   sha256_list)
         self._write_metadata(backup,
                              backup.volume_id,
                              container,
                              object_list,
                              volume_meta,
-                             extra_metadata)
+                             extra_metadata,
+                             sparse=sparse)
         # NOTE(whoami-rajat) : The object_id variable is used to name
         # the backup objects and hence differs from the object_count
         # variable, therefore the increment of object_id value in the last
@@ -494,6 +512,107 @@ class ChunkedBackupDriver(driver.BackupDriver, metaclass=abc.ABCMeta):
                                                extra_usage_info=
                                                object_meta)
 
+    @staticmethod
+    def _volume_file_has_cbt(volume_file):
+        """Return True if ``volume_file`` carries CBT extent metadata.
+
+        The backup manager wraps the device file in a
+        ``CBTVolumeFileWrapper`` only when the volume backend supports CBT
+        and a usable parent reference point exists; presence of the
+        ``get_cbt_extents`` attribute is therefore the agreed signal that
+        the CBT incremental backup path should be taken.
+        """
+        return hasattr(volume_file, 'get_cbt_extents')
+
+    def _save_cbt_metadata(self, backup, to_snapshot, cbt_backend,
+                           reference_cinder_snapshot_id=None):
+        """Persist the CBT reference point on ``backup``.
+
+        The next incremental backup reads this back via
+        ``BackupManager._maybe_get_cbt_info`` to ask the volume driver for
+        the changed extents between this snapshot and the new one.
+
+        ``reference_cinder_snapshot_id`` is recorded when the reference is an
+        adopted temp snapshot (an in-use volume backup), so the backup
+        manager can later delete it via the snapshot API rather than
+        ``delete_cbt_snapshot``.
+
+        Stored as a JSON string because ``Backup.metadata`` is a
+        ``DictOfStringsField``.
+        """
+        cbt_meta = {
+            'reference_snapshot': to_snapshot,
+            'cbt_backend': cbt_backend,
+        }
+        if reference_cinder_snapshot_id:
+            cbt_meta['reference_snapshot_cinder_id'] = (
+                reference_cinder_snapshot_id)
+        meta = dict(backup.metadata) if backup.metadata else {}
+        meta['cbt_metadata'] = json.dumps(cbt_meta, sort_keys=True)
+        backup.metadata = meta
+        backup.save()
+
+    def _backup_cbt(self, backup, volume_file, container, object_meta,
+                    extra_metadata, volume_size_bytes, total_block_sent_num,
+                    notify_progress):
+        """Back up only the extents reported by the volume driver's CBT API.
+
+        ``volume_file`` must be a ``CBTVolumeFileWrapper``; sparse extents
+        (``exists=False``) are skipped entirely, written extents are read
+        from the device at their byte offset and shipped via
+        ``_backup_chunk`` in ``chunk_size_bytes`` slices.
+
+        Returns ``(total_block_sent_num, is_backup_canceled)`` so the caller
+        can finalise progress reporting consistently with the full-scan
+        path.
+        """
+        is_backup_canceled = False
+        counter = 0
+
+        def _canceled():
+            with backup.as_read_deleted():
+                backup.refresh()
+            return backup.status in (fields.BackupStatus.DELETING,
+                                     fields.BackupStatus.DELETED)
+
+        for extent in volume_file.get_cbt_extents():
+            if _canceled():
+                is_backup_canceled = True
+                self.delete_backup(backup)
+                LOG.debug('Cancel the backup process of %s.', backup.id)
+                break
+            if not extent.get('exists'):
+                continue
+            offset = extent['offset']
+            remaining = extent['length']
+            volume_file.seek(offset)
+            while remaining > 0:
+                read_bytes = min(self.chunk_size_bytes, remaining)
+                data = volume_file.read(read_bytes)
+                if not data:
+                    break
+                self._backup_chunk(backup, container, data, offset,
+                                   object_meta, extra_metadata)
+                offset += len(data)
+                remaining -= len(data)
+                total_block_sent_num += self.data_block_num
+                counter += 1
+                if counter == self.data_block_num:
+                    notify_progress(total_block_sent_num)
+                    counter = 0
+                    # A single CBT extent can span most of the volume, so
+                    # honour cancellation mid-extent (at the same cadence as
+                    # progress reporting), not just between extents.
+                    if _canceled():
+                        is_backup_canceled = True
+                        self.delete_backup(backup)
+                        LOG.debug('Cancel the backup process of %s.',
+                                  backup.id)
+                        break
+            if is_backup_canceled:
+                break
+        return total_block_sent_num, is_backup_canceled
+
     def _calculate_sha(self, data):
         """Calculate SHA256 of a data chunk.
 
@@ -524,29 +643,51 @@ class ChunkedBackupDriver(driver.BackupDriver, metaclass=abc.ABCMeta):
                     'block size for creating hash.')
             raise exception.InvalidBackup(reason=err)
 
+        cbt_enabled = self._volume_file_has_cbt(volume_file)
+        # When CBT is active the backend's change-tracking API replaces the
+        # SHA256 comparison entirely.  ``cbt_extents`` is the list of changed
+        # extents for a CBT incremental, or ``None`` for a CBT *bootstrap*
+        # (a full backup that scans the whole volume but records a reference
+        # point so the next backup can run as a CBT incremental).
+        cbt_extents = volume_file.get_cbt_extents() if cbt_enabled else None
+
         # Read the shafile of the parent backup if backup['parent_id']
-        # is given.
+        # is given. In CBT mode the backend's change-tracking API replaces
+        # SHA-comparison entirely so we skip the sha256 file load.
         parent_backup_shafile = None
         parent_backup = None
-        if backup.parent_id:
+        if backup.parent_id and not cbt_enabled:
+            # Backup.get_by_id always loads the metadata optional field, so
+            # parent_backup.metadata is populated for the CBT check below.
             parent_backup = objects.Backup.get_by_id(self.context,
                                                      backup.parent_id)
-            parent_backup_shafile = self._read_sha256file(parent_backup)
-            parent_backup_shalist = parent_backup_shafile['sha256s']
-            if (parent_backup_shafile['chunk_size'] !=
-                    self.sha_block_size_bytes):
-                err = (_('Hash block size has changed since the last '
-                         'backup. New hash block size: %(new)s. Old hash '
-                         'block size: %(old)s. Do a full backup.')
-                       % {'old': parent_backup_shafile['chunk_size'],
-                          'new': self.sha_block_size_bytes})
-                raise exception.InvalidBackup(reason=err)
-            # If the volume size increased since the last backup, fail
-            # the incremental backup and ask user to do a full backup.
-            if backup.size > parent_backup.size:
-                err = _('Volume size increased since the last '
-                        'backup. Do a full backup.')
-                raise exception.InvalidBackup(reason=err)
+            if (parent_backup.metadata or {}).get('cbt_metadata'):
+                # The parent was created via the CBT path and therefore has
+                # no per-block SHA256 file to diff against.  Rather than fail
+                # (the SHA file read would raise), transparently promote this
+                # backup to a full backup.
+                LOG.warning('Parent backup %(parent)s of backup %(backup)s '
+                            'was created with Changed Block Tracking and has '
+                            'no SHA256 file; promoting to a full backup.',
+                            {'parent': backup.parent_id, 'backup': backup.id})
+                parent_backup = None
+            else:
+                parent_backup_shafile = self._read_sha256file(parent_backup)
+                parent_backup_shalist = parent_backup_shafile['sha256s']
+                if (parent_backup_shafile['chunk_size'] !=
+                        self.sha_block_size_bytes):
+                    err = (_('Hash block size has changed since the last '
+                             'backup. New hash block size: %(new)s. Old hash '
+                             'block size: %(old)s. Do a full backup.')
+                           % {'old': parent_backup_shafile['chunk_size'],
+                              'new': self.sha_block_size_bytes})
+                    raise exception.InvalidBackup(reason=err)
+                # If the volume size increased since the last backup, fail
+                # the incremental backup and ask user to do a full backup.
+                if backup.size > parent_backup.size:
+                    err = _('Volume size increased since the last '
+                            'backup. Do a full backup.')
+                    raise exception.InvalidBackup(reason=err)
 
         (object_meta, object_sha256, extra_metadata, container,
          volume_size_bytes) = self._prepare_backup(backup)
@@ -569,81 +710,103 @@ class ChunkedBackupDriver(driver.BackupDriver, metaclass=abc.ABCMeta):
         if self.enable_progress_timer:
             timer.start(interval=self.backup_timer_interval)
 
-        sha256_list = object_sha256['sha256s']
-        shaindex = 0
-        is_backup_canceled = False
-        while True:
-            # First of all, we check the status of this backup. If it
-            # has been changed to delete or has been deleted, we cancel the
-            # backup process to do forcing delete.
-            with backup.as_read_deleted():
-                backup.refresh()
-            if backup.status in (fields.BackupStatus.DELETING,
-                                 fields.BackupStatus.DELETED):
-                is_backup_canceled = True
-                # To avoid the chunk left when deletion complete, need to
-                # clean up the object of chunk again.
-                self.delete_backup(backup)
-                LOG.debug('Cancel the backup process of %s.', backup.id)
-                break
-            data_offset = volume_file.tell()
-            read_bytes = self.chunk_size_bytes
-            data = volume_file.read(read_bytes)
-
-            if data == b'':
-                break
-
-            # Calculate new shas with the datablock.
-            shalist = eventlet.tpool.execute(self._calculate_sha, data)
-            sha256_list.extend(shalist)
-
-            # If parent_backup is not None, that means an incremental
-            # backup will be performed.
-            if parent_backup:
-                # Find the extent that needs to be backed up.
-                extent_off = -1
-                for idx, sha in enumerate(shalist):
-                    if sha != parent_backup_shalist[shaindex]:
-                        if extent_off == -1:
-                            # Start of new extent.
-                            extent_off = idx * self.sha_block_size_bytes
-                    else:
-                        if extent_off != -1:
-                            # We've reached the end of extent.
-                            extent_end = idx * self.sha_block_size_bytes
-                            segment = data[extent_off:extent_end]
-                            self._backup_chunk(backup, container, segment,
-                                               data_offset + extent_off,
-                                               object_meta,
-                                               extra_metadata)
-                            extent_off = -1
-                    shaindex += 1
-
-                # The last extent extends to the end of data buffer.
-                if extent_off != -1:
-                    extent_end = len(data)
-                    segment = data[extent_off:extent_end]
-                    self._backup_chunk(backup, container, segment,
-                                       data_offset + extent_off,
-                                       object_meta, extra_metadata)
-                    extent_off = -1
-            else:  # Do a full backup.
-                self._backup_chunk(backup, container, data, data_offset,
-                                   object_meta, extra_metadata)
-
-            # Notifications
-            total_block_sent_num += self.data_block_num
-            counter += 1
-            if counter == self.data_block_num:
-                # Send the notification to Ceilometer when the chunk
-                # number reaches the data_block_num.  The backup percentage
-                # is put in the metadata as the extra information.
+        if cbt_extents is not None:
+            # CBT incremental: ship only the extents the backend reported as
+            # changed.  No full scan, no SHA256 comparison.
+            def _notify_at(sent):
                 self._send_progress_notification(self.context, backup,
-                                                 object_meta,
-                                                 total_block_sent_num,
+                                                 object_meta, sent,
                                                  volume_size_bytes)
-                # Reset the counter
-                counter = 0
+            total_block_sent_num, is_backup_canceled = self._backup_cbt(
+                backup, volume_file, container, object_meta, extra_metadata,
+                volume_size_bytes, total_block_sent_num, _notify_at)
+        else:
+            # Full scan: a plain full backup, a SHA-diff incremental, or a
+            # CBT bootstrap (full backup that records a reference point).
+            sha256_list = object_sha256['sha256s']
+            shaindex = 0
+            is_backup_canceled = False
+            while True:
+                # First of all, we check the status of this backup. If it
+                # has been changed to delete or has been deleted, we cancel the
+                # backup process to do forcing delete.
+                with backup.as_read_deleted():
+                    backup.refresh()
+                if backup.status in (fields.BackupStatus.DELETING,
+                                     fields.BackupStatus.DELETED):
+                    is_backup_canceled = True
+                    # To avoid the chunk left when deletion complete, need to
+                    # clean up the object of chunk again.
+                    self.delete_backup(backup)
+                    LOG.debug('Cancel the backup process of %s.', backup.id)
+                    break
+                data_offset = volume_file.tell()
+                read_bytes = self.chunk_size_bytes
+                data = volume_file.read(read_bytes)
+
+                if data == b'':
+                    break
+
+                # Calculate new shas with the datablock.  Skipped for a CBT
+                # dense bootstrap (cbt_enabled with no extent list): the
+                # backend's change tracking replaces SHA comparison, the
+                # SHA256 file is not written (skip_sha256), and there is no
+                # SHA-diff parent to compare against, so hashing every chunk
+                # would only waste CPU.
+                if not cbt_enabled:
+                    shalist = eventlet.tpool.execute(self._calculate_sha, data)
+                    sha256_list.extend(shalist)
+
+                # If parent_backup is not None, that means an incremental
+                # backup will be performed.
+                if parent_backup:
+                    # Find the extent that needs to be backed up.
+                    extent_off = -1
+                    for idx, sha in enumerate(shalist):
+                        if sha != parent_backup_shalist[shaindex]:
+                            if extent_off == -1:
+                                # Start of new extent.
+                                extent_off = idx * self.sha_block_size_bytes
+                        else:
+                            if extent_off != -1:
+                                # We've reached the end of extent.
+                                extent_end = idx * self.sha_block_size_bytes
+                                segment = data[extent_off:extent_end]
+                                self._backup_chunk(backup, container, segment,
+                                                   data_offset + extent_off,
+                                                   object_meta,
+                                                   extra_metadata)
+                                extent_off = -1
+                        shaindex += 1
+
+                    # The last extent extends to the end of data buffer.
+                    if extent_off != -1:
+                        extent_end = len(data)
+                        segment = data[extent_off:extent_end]
+                        self._backup_chunk(backup, container, segment,
+                                           data_offset + extent_off,
+                                           object_meta, extra_metadata)
+                        extent_off = -1
+                else:  # Do a full backup.
+                    self._backup_chunk(backup, container, data, data_offset,
+                                       object_meta, extra_metadata)
+
+                # Notifications
+                total_block_sent_num += self.data_block_num
+                counter += 1
+                if counter == self.data_block_num:
+                    # Send the notification to Ceilometer when the chunk
+                    # number reaches the data_block_num.  The backup
+                    # percentage is put in the metadata as the extra
+                    # information.
+                    self._send_progress_notification(self.context, backup,
+                                                     object_meta,
+                                                     total_block_sent_num,
+                                                     volume_size_bytes)
+                    # Reset the counter
+                    counter = 0
+
+            object_sha256['sha256s'] = sha256_list
 
         # Stop the timer.
         timer.stop()
@@ -654,7 +817,6 @@ class ChunkedBackupDriver(driver.BackupDriver, metaclass=abc.ABCMeta):
         # All the data have been sent, the backup_percent reaches 100.
         self._send_progress_end(self.context, backup, object_meta)
 
-        object_sha256['sha256s'] = sha256_list
         if backup_metadata:
             try:
                 self._backup_metadata(backup, object_meta)
@@ -664,7 +826,59 @@ class ChunkedBackupDriver(driver.BackupDriver, metaclass=abc.ABCMeta):
                     LOG.exception("Backup volume metadata failed.")
                     self.delete_backup(backup)
 
-        self._finalize_backup(backup, container, object_meta, object_sha256)
+        if cbt_enabled:
+            # Record the reference point so the next backup can run as a CBT
+            # incremental, and skip the SHA256 file (unused in CBT mode).
+            self._save_cbt_metadata(
+                backup,
+                volume_file.get_cbt_reference_point(),
+                volume_file.get_cbt_backend(),
+                reference_cinder_snapshot_id=(
+                    volume_file.get_cbt_reference_cinder_snapshot_id()))
+            # A CBT *full* backup (no parent) that shipped only the allocation
+            # map is sparse: it omitted the volume's holes.  Flag it so a
+            # restore onto a volume that already holds data zero-fills those
+            # holes.  Incrementals (deltas layered on a base) and dense
+            # bootstraps (cbt_extents is None) must not be flagged.
+            sparse_full = cbt_extents is not None and not backup.parent_id
+            self._finalize_backup(backup, container, object_meta,
+                                  object_sha256, skip_sha256=True,
+                                  sparse=sparse_full)
+        else:
+            self._finalize_backup(backup, container, object_meta,
+                                  object_sha256)
+
+    def _zero_fill_uncovered(self, volume_file, metadata_objects, size_bytes):
+        """Write zeros to byte ranges not covered by any backup object.
+
+        Used when restoring a sparse (CBT allocation-map) FULL backup onto a
+        destination volume that may already hold data: the source's holes read
+        back as zero, so any target byte within the volume that was not
+        restored from a backup object must be explicitly zeroed, or stale data
+        already on the target would survive the restore.
+        """
+        covered = sorted(
+            (info['offset'], info['offset'] + info['length'])
+            for obj in metadata_objects
+            for info in (obj[list(obj.keys())[0]],))
+        zero_chunk = b'\0' * self.chunk_size_bytes
+
+        def _zero(start, end):
+            volume_file.seek(start)
+            remaining = end - start
+            while remaining > 0:
+                n = min(remaining, len(zero_chunk))
+                volume_file.write(zero_chunk[:n])
+                remaining -= n
+
+        pos = 0
+        for start, end in covered:
+            if start > pos:
+                _zero(pos, start)
+            pos = max(pos, end)
+        if pos < size_bytes:
+            _zero(pos, size_bytes)
+        volume_file.flush()
 
     def _restore_v1(self, backup, volume_id, metadata, volume_file,
                     volume_is_new, requested_backup):
@@ -747,6 +961,18 @@ class ChunkedBackupDriver(driver.BackupDriver, metaclass=abc.ABCMeta):
             # threads can run, allowing for among other things the service
             # status to be updated
             eventlet.sleep(0)
+
+        # A sparse (CBT allocation-map) FULL backup stored only allocated
+        # extents.  When restoring onto a volume that may already hold data,
+        # zero the ranges that had no backup object so the source's holes do
+        # not surface as stale target data.  A fresh volume is already zeroed,
+        # and incremental backups (deltas layered on a base) are never flagged
+        # sparse, so this runs only for the sparse full at the base of a chain.
+        if metadata.get('sparse') and not volume_is_new:
+            LOG.debug('zero-filling holes for sparse full backup %s',
+                      backup_id)
+            self._zero_fill_uncovered(volume_file, metadata_objects,
+                                      int(backup['size']) * units.Gi)
         LOG.debug('v1 volume backup restore of %s finished.',
                   backup_id)
 
@@ -796,10 +1022,18 @@ class ChunkedBackupDriver(driver.BackupDriver, metaclass=abc.ABCMeta):
         index = len(backup_list) - 1
         while index >= 0:
             backup1 = backup_list[index]
+            # ``volume_is_new`` lets the base restore skip writing all-zero
+            # chunks (a pristine target already reads as zero).  That is only
+            # safe for the *first* backup applied: once the base has written
+            # data, an incremental layered on top must write its zero regions
+            # too, or a range that changed from data to zero would keep the
+            # base's stale data.  So only the base (the last entry, applied
+            # first) is treated as new.
+            is_base = index == len(backup_list) - 1
             index = index - 1
             metadata = self._read_metadata(backup1)
             restore_func(backup1, volume_id, metadata, volume_file,
-                         volume_is_new, backup)
+                         volume_is_new and is_base, backup)
 
             volume_meta = metadata.get('volume_meta', None)
             try:
