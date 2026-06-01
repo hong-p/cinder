@@ -1,0 +1,12 @@
+---
+fixes:
+  - |
+    Fixed a data-corruption bug when restoring an incremental backup chain
+    (chunked backup drivers: Swift, S3, Google, NFS, Ceph, ...) to a *new* or
+    sparse volume.  The base backup is restored skipping all-zero chunks
+    (the fresh target already reads as zero), but that optimisation was also
+    applied to the incremental backups layered on top, so a region that
+    changed from data to zero between backups was skipped instead of being
+    zeroed -- leaving the base backup's stale data at that offset in the
+    restored volume.  Incrementals are now always written in full; only the
+    base backup skips zero chunks.

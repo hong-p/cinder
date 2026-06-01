@@ -43,6 +43,7 @@ TERMINATE_POLICY = "volume_extension:volume_actions:terminate_connection"
 INITIALIZE_POLICY = "volume_extension:volume_actions:initialize_connection"
 REIMAGE_POLICY = "volume:reimage"
 REIMAGE_RESERVED_POLICY = "volume:reimage_reserved"
+LIST_CHANGED_BLOCKS_POLICY = "volume:list_changed_blocks"
 
 deprecated_extend_policy = base.CinderDeprecatedRule(
     name=EXTEND_POLICY,
@@ -355,6 +356,19 @@ volume_action_policies = [
             {
                 'method': 'POST',
                 'path': '/volumes/{volume_id}/action (os-reimage)'
+            }
+        ]),
+    policy.DocumentedRuleDefault(
+        name=LIST_CHANGED_BLOCKS_POLICY,
+        check_str=base.SYSTEM_ADMIN_OR_PROJECT_MEMBER,
+        description="List the changed block extents between two of a "
+                    "volume's snapshots using the backend's Changed Block "
+                    "Tracking (CBT) support.",
+        operations=[
+            {
+                'method': 'POST',
+                'path':
+                    '/volumes/{volume_id}/action (os-list_changed_blocks)'
             }
         ]),
 ]

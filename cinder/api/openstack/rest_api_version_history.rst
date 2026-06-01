@@ -561,3 +561,11 @@ API request and response schema are unchanged.
 Add the ``os-extend_volume_completion`` volume action, which Nova can use
 to notify Cinder of success and error when handling a ``volume-extended``
 external server event.
+
+3.72
+----
+Add the ``os-list_changed_blocks`` volume action, which returns the list of
+changed block extents between two of the volume's snapshots using the
+backend's Changed Block Tracking (CBT) support. This lets external backup
+tools query changed blocks directly, in addition to cinder-backup's internal
+use of the same capability. Backends that do not support CBT return a 409.

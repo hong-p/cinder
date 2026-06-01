@@ -157,14 +157,16 @@ REST_API_VERSION_HISTORY = """
     * 3.69 - Allow null value for shared_targets
     * 3.70 - Support encrypted volume transfers
     * 3.71 - Support 'os-extend_volume_completion' volume action
+    * 3.72 - Support 'os-list_changed_blocks' volume action to query a
+             backend's Changed Block Tracking (CBT) information.
 """
 
 # The minimum and maximum versions of the API supported
 # The default api version request is defined to be the
 # minimum version of the API supported.
 _MIN_API_VERSION = "3.0"
-_MAX_API_VERSION = "3.71"
-UPDATED = "2023-08-31T00:00:00Z"
+_MAX_API_VERSION = "3.72"
+UPDATED = "2026-06-01T00:00:00Z"
 
 
 # NOTE(cyeoh): min and max versions declared as functions so we can

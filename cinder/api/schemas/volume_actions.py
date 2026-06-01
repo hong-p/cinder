@@ -257,3 +257,28 @@ reimage = {
     'required': ['os-reimage'],
     'additionalProperties': False,
 }
+
+
+list_changed_blocks = {
+    'type': 'object',
+    'properties': {
+        'os-list_changed_blocks': {
+            'type': 'object',
+            'properties': {
+                # Omit base_snapshot_id (or pass null) to enumerate all
+                # allocated blocks of the target snapshot (full diff).
+                'base_snapshot_id': parameter_types.uuid_allow_null,
+                'target_snapshot_id': parameter_types.uuid,
+                # Optional byte window and pagination over the result.
+                'offset': {'type': 'integer', 'minimum': 0},
+                'length': {'type': 'integer', 'minimum': 1},
+                'marker': {'type': 'integer', 'minimum': 0},
+                'limit': {'type': 'integer', 'minimum': 1},
+            },
+            'required': ['target_snapshot_id'],
+            'additionalProperties': False,
+        },
+    },
+    'required': ['os-list_changed_blocks'],
+    'additionalProperties': False,
+}
