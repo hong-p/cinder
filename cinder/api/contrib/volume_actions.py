@@ -419,7 +419,8 @@ class VolumeActionsController(wsgi.Controller):
 
     @wsgi.Controller.api_version(mv.LIST_CHANGED_BLOCKS)
     @wsgi.action('os-list_changed_blocks')
-    @validation.schema(schema.list_changed_blocks, mv.LIST_CHANGED_BLOCKS)
+    @validation.schema(volume_action.list_changed_blocks,
+                       mv.LIST_CHANGED_BLOCKS)
     def _list_changed_blocks(self, req, id, body):
         """Return changed block extents between two of the volume's snapshots.
 

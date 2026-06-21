@@ -36,6 +36,7 @@ intact.
 """
 
 import functools
+import threading
 import time
 import typing
 from typing import Any, Optional, Union
