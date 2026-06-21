@@ -1581,6 +1581,80 @@ class RBDDriver(driver.CloneableImageVD, driver.MigrateVD,
             LOG.info("Snapshot %s does not exist in backend.",
                      snap_name)
 
+    def create_cbt_snapshot(self,
+                            volume: Volume,
+                            snapshot: str) -> Optional[str]:
+        """Create an RBD snapshot to serve as a CBT reference point."""
+        try:
+            with RBDVolumeProxy(self, volume.name) as rbd_image:
+                rbd_image.create_snap(snapshot)
+        except self.rbd.Error:
+            LOG.exception("Failed to create CBT reference snapshot "
+                          "%(snap)s for volume %(vol)s.",
+                          {'snap': snapshot, 'vol': volume.name})
+            return None
+        return snapshot
+
+    def delete_cbt_snapshot(self,
+                            volume: Volume,
+                            snapshot: str) -> None:
+        """Best-effort removal of an RBD CBT reference snapshot."""
+        try:
+            with RBDVolumeProxy(self, volume.name) as rbd_image:
+                rbd_image.remove_snap(snapshot)
+        except self.rbd.ImageNotFound:
+            # Already absent: treat as success (idempotent contract).
+            pass
+        except self.rbd.Error:
+            LOG.warning("Best-effort cleanup of CBT reference snapshot "
+                       "%(snap)s for volume %(vol)s failed.",
+                       {'snap': snapshot, 'vol': volume.name})
+
+    def get_cbt_extents(self,
+                        volume: Volume,
+                        from_snapshot: Optional[str],
+                        to_snapshot: str) -> Optional[list[dict]]:
+        """Return list of changed extents between two snapshots.
+
+        Both from_snapshot and to_snapshot must already exist (created via
+        create_cbt_snapshot), except from_snapshot may be None to request
+        the volume's allocation map instead of a diff between two points.
+        Uses rbd_image.diff_iterate() to find changed blocks; passing
+        from_snapshot=None straight through to diff_iterate() already
+        gives this "diff against an empty image" behavior, so no special
+        casing is needed here. Adjacent extents of the same exists value
+        are merged to minimize the size of the returned list.
+
+        Returns None on any failure so the backup manager can fall back
+        to a plain full backup, rather than a partial/guessed diff.
+        """
+        extents: list[dict] = []
+
+        def iter_cb(offset: int, length: int, exists: bool) -> None:
+            if (extents and extents[-1]['exists'] == exists and
+                    extents[-1]['offset'] + extents[-1]['length'] == offset):
+                extents[-1]['length'] += length
+            else:
+                extents.append({'offset': offset, 'length': length,
+                                'exists': exists})
+
+        try:
+            # Open the image as of to_snapshot so diff_iterate(from_snapshot)
+            # reports the changes between from_snapshot and to_snapshot,
+            # without needing to create to_snapshot here.
+            with RBDVolumeProxy(self, volume.name,
+                               snapshot=to_snapshot) as rbd_image:
+                rbd_image.diff_iterate(0, rbd_image.size(), from_snapshot,
+                                       iter_cb)
+        except self.rbd.Error:
+            LOG.exception("Failed to compute CBT extents for volume "
+                          "%(vol)s between %(from_snap)s and %(to_snap)s.",
+                          {'vol': volume.name, 'from_snap': from_snapshot,
+                           'to_snap': to_snapshot})
+            return None
+
+        return extents
+
     def snapshot_revert_use_temp_snapshot(self) -> bool:
         """Disable the use of a temporary snapshot on revert."""
         return False
