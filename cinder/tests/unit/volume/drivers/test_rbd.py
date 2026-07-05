@@ -65,6 +65,10 @@ class MockImageNotFoundException(MockException):
     """Used as mock for rbd.ImageNotFound."""
 
 
+class MockObjectNotFoundException(MockException):
+    """Used as mock for rbd.ObjectNotFound."""
+
+
 class MockImageBusyException(MockException):
     """Used as mock for rbd.ImageBusy."""
 
@@ -122,6 +126,7 @@ def common_mocks(f):
             inst.mock_rbd.Error = Exception
             inst.mock_rbd.ImageBusy = MockImageBusyException
             inst.mock_rbd.ImageNotFound = MockImageNotFoundException
+            inst.mock_rbd.ObjectNotFound = MockObjectNotFoundException
             inst.mock_rbd.ImageExists = MockImageExistsException
             inst.mock_rbd.ImageHasSnapshots = MockImageHasSnapshotsException
             inst.mock_rbd.InvalidArgument = MockInvalidArgument
@@ -1314,11 +1319,15 @@ class RBDTestCase(test.TestCase):
         proxy = self.mock_proxy.return_value
         proxy.__enter__.return_value = proxy
 
-        self.driver.create_snapshot(self.snapshot)
+        model_update = self.driver.create_snapshot(self.snapshot)
 
         args = [str(self.snapshot.name)]
         proxy.create_snap.assert_called_with(*args)
         proxy.protect_snap.assert_called_with(*args)
+        # The backend snap name is exposed as provider_id so the
+        # changed-blocks API can pass it to get_cbt_extents().
+        self.assertEqual({'provider_id': str(self.snapshot.name)},
+                         model_update)
 
     @common_mocks
     @mock.patch('cinder.objects.Volume.get_by_id')
@@ -3635,6 +3644,206 @@ class RBDTestCase(test.TestCase):
                                             fake_image_meta,
                                             fake_vol_path,
                                             mock.sentinel.volume)
+
+
+@ddt.ddt
+class RBDCBTTestCase(test.TestCase):
+    """Changed Block Tracking (CBT) support for the RBD driver."""
+
+    CHUNK = 4 * 1024 * 1024  # librbd object size used in these tests
+
+    def setUp(self):
+        global RAISED_EXCEPTIONS
+        RAISED_EXCEPTIONS = []
+        super(RBDCBTTestCase, self).setUp()
+
+        self.cfg = RBDTestCase._make_configuration()
+        mock_exec = mock.Mock()
+        mock_exec.return_value = ('', '')
+        self.driver = driver.RBDDriver(execute=mock_exec,
+                                       configuration=self.cfg)
+        self.driver.set_initialized()
+
+        self.context = context.get_admin_context()
+        self.volume_a = fake_volume.fake_volume_obj(
+            self.context,
+            **{'name': u'volume-0000000a',
+               'id': '4c39c3c7-168f-4b32-b585-77f1b3bf0a38',
+               'use_quota': True,
+               'size': 10})
+
+    def _image(self):
+        """The rbd image yielded by the mocked RBDVolumeProxy."""
+        image = self.mock_proxy.return_value.__enter__.return_value
+        image.size.return_value = 10 * self.CHUNK
+        return image
+
+    @staticmethod
+    def _diff_returning(reported):
+        """Fake diff_iterate that replays ``reported`` through the callback."""
+        def fake_diff(start, scan_len, from_snap, cb):
+            for offset, length, exists in reported:
+                cb(offset, length, exists)
+        return fake_diff
+
+    # -- create_cbt_snapshot / delete_cbt_snapshot ------------------------
+
+    @common_mocks
+    def test_create_cbt_snapshot_success(self):
+        image = self.mock_proxy.return_value.__enter__.return_value
+
+        ret = self.driver.create_cbt_snapshot(self.volume_a, 'cbt-ref')
+
+        self.assertEqual('cbt-ref', ret)
+        image.create_snap.assert_called_once_with('cbt-ref')
+
+    @common_mocks
+    def test_create_cbt_snapshot_error_returns_none(self):
+        image = self.mock_proxy.return_value.__enter__.return_value
+        image.create_snap.side_effect = self.mock_rbd.Error('boom')
+
+        ret = self.driver.create_cbt_snapshot(self.volume_a, 'cbt-ref')
+
+        self.assertIsNone(ret)
+
+    @common_mocks
+    def test_delete_cbt_snapshot_idempotent_image_not_found(self):
+        image = self.mock_proxy.return_value.__enter__.return_value
+        image.remove_snap.side_effect = self.mock_rbd.ImageNotFound()
+
+        # Must not raise for an already-absent snapshot.
+        self.assertIsNone(
+            self.driver.delete_cbt_snapshot(self.volume_a, 'cbt-ref'))
+
+    @common_mocks
+    def test_delete_cbt_snapshot_idempotent_object_not_found(self):
+        image = self.mock_proxy.return_value.__enter__.return_value
+        image.remove_snap.side_effect = self.mock_rbd.ObjectNotFound()
+
+        self.assertIsNone(
+            self.driver.delete_cbt_snapshot(self.volume_a, 'cbt-ref'))
+
+    @common_mocks
+    def test_delete_cbt_snapshot_success(self):
+        image = self.mock_proxy.return_value.__enter__.return_value
+
+        self.driver.delete_cbt_snapshot(self.volume_a, 'cbt-ref')
+
+        image.remove_snap.assert_called_once_with('cbt-ref')
+
+    # -- get_cbt_extents --------------------------------------------------
+
+    @common_mocks
+    def test_get_cbt_extents_none_to_snapshot(self):
+        # A missing target snapshot signals fallback, not an error.
+        self.assertIsNone(
+            self.driver.get_cbt_extents(self.volume_a, 'snap1', None))
+        self.mock_proxy.assert_not_called()
+
+    @common_mocks
+    def test_get_cbt_extents_rbd_error_returns_none(self):
+        image = self._image()
+        image.diff_iterate.side_effect = self.mock_rbd.Error('boom')
+
+        self.assertIsNone(
+            self.driver.get_cbt_extents(self.volume_a, 'snap1', 'snap2'))
+
+    @common_mocks
+    def test_get_cbt_extents_incremental_discard_maps_to_true(self):
+        # Incremental mode: a discard (exists=False) is data->zero and must
+        # still be shipped, so it is recorded as exists=True.
+        image = self._image()
+        image.diff_iterate.side_effect = self._diff_returning(
+            [(0, self.CHUNK, False)])
+
+        extents = self.driver.get_cbt_extents(
+            self.volume_a, 'snap1', 'snap2')
+
+        self.assertEqual(
+            [{'offset': 0, 'length': self.CHUNK, 'exists': True}], extents)
+
+    @common_mocks
+    def test_get_cbt_extents_allocation_map_keeps_exists(self):
+        # Allocation-map mode (from_snapshot=None): keep exists as reported.
+        image = self._image()
+        image.diff_iterate.side_effect = self._diff_returning(
+            [(0, self.CHUNK, True),
+             (2 * self.CHUNK, self.CHUNK, False)])
+
+        extents = self.driver.get_cbt_extents(self.volume_a, None, 'snap2')
+
+        self.assertEqual(
+            [{'offset': 0, 'length': self.CHUNK, 'exists': True},
+             {'offset': 2 * self.CHUNK, 'length': self.CHUNK,
+              'exists': False}],
+            extents)
+        # from_snapshot=None is passed straight through to diff_iterate.
+        _, _, from_snap, _ = image.diff_iterate.call_args.args
+        self.assertIsNone(from_snap)
+
+    @common_mocks
+    def test_get_cbt_extents_consolidates_adjacent(self):
+        # Three contiguous, same-exists extents collapse into one.
+        image = self._image()
+        image.diff_iterate.side_effect = self._diff_returning(
+            [(0, self.CHUNK, True),
+             (self.CHUNK, self.CHUNK, True),
+             (2 * self.CHUNK, self.CHUNK, True)])
+
+        extents = self.driver.get_cbt_extents(
+            self.volume_a, 'snap1', 'snap2')
+
+        self.assertEqual(
+            [{'offset': 0, 'length': 3 * self.CHUNK, 'exists': True}],
+            extents)
+
+    @common_mocks
+    def test_get_cbt_extents_window_pushdown_and_clip(self):
+        # offset/length are pushed down to diff_iterate as (start, scan_len),
+        # and object-aligned extents overhanging the window are clipped.
+        image = self._image()
+        # librbd reports the whole object [0, 6*CHUNK) even though we asked
+        # for the window starting at CHUNK.
+        image.diff_iterate.side_effect = self._diff_returning(
+            [(0, 6 * self.CHUNK, True)])
+
+        extents = self.driver.get_cbt_extents(
+            self.volume_a, 'snap1', 'snap2',
+            offset=self.CHUNK, length=3 * self.CHUNK)
+
+        # Pushed down clamped range: start=CHUNK, scan_len=min(3C, 10C-C)=3C.
+        start, scan_len, _, _ = image.diff_iterate.call_args.args
+        self.assertEqual(self.CHUNK, start)
+        self.assertEqual(3 * self.CHUNK, scan_len)
+        # Clipped exactly to [CHUNK, 4*CHUNK).
+        self.assertEqual(
+            [{'offset': self.CHUNK, 'length': 3 * self.CHUNK,
+              'exists': True}],
+            extents)
+
+    @common_mocks
+    def test_get_cbt_extents_offset_past_end_is_empty(self):
+        image = self._image()  # size == 10 * CHUNK
+
+        extents = self.driver.get_cbt_extents(
+            self.volume_a, 'snap1', 'snap2', offset=20 * self.CHUNK)
+
+        self.assertEqual([], extents)
+        image.diff_iterate.assert_not_called()
+
+    @common_mocks
+    def test_get_cbt_extents_limit_overfetch(self):
+        # window_cbt_page over-fetches one extent past limit (limit + 1) so
+        # the API layer can detect further pages.
+        image = self._image()
+        # Five non-adjacent extents so none are consolidated.
+        image.diff_iterate.side_effect = self._diff_returning(
+            [(i * 2 * self.CHUNK, self.CHUNK, True) for i in range(5)])
+
+        extents = self.driver.get_cbt_extents(
+            self.volume_a, 'snap1', 'snap2', limit=2)
+
+        self.assertEqual(3, len(extents))  # limit(2) + 1 over-fetch
 
 
 class ManagedRBDTestCase(test_driver.BaseDriverTestCase):
