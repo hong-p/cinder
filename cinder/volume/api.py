@@ -720,7 +720,8 @@ class API(base.Base):
         return volume
 
     def get_changed_blocks(self, context, volume, base_snapshot,
-                           target_snapshot):
+                           target_snapshot, offset=None, length=None,
+                           marker=None, limit=None):
         """Return the changed-block extents between two volume snapshots.
 
         Uses the backend's Changed Block Tracking (CBT) support via the same
@@ -728,6 +729,10 @@ class API(base.Base):
         The two snapshots must already exist and belong to ``volume``;
         ``base_snapshot`` may be ``None`` to enumerate all allocated blocks of
         ``target_snapshot`` (a full diff).
+
+        The optional ``offset``/``length``/``marker``/``limit`` window is
+        forwarded to the driver so that only the requested page of extents is
+        computed into memory and crosses Oslo RPC.
 
         Returns the list of ``{offset, length, exists}`` extents, or ``None``
         if the backend does not support CBT or the diff could not be computed
@@ -747,14 +752,41 @@ class API(base.Base):
                              "changed blocks (current status: %(status)s).")
                     % {'snap': snapshot.id, 'status': snapshot.status})
 
-        if not self.volume_rpcapi.supports_cbt(context, volume):
-            LOG.info("Changed block tracking is not supported by the backend "
-                     "for volume %s.", volume.id)
+        try:
+            if not self.volume_rpcapi.supports_cbt(context, volume):
+                LOG.info("Changed block tracking is not supported by the "
+                         "backend for volume %s.", volume.id)
+                return None
+        except Exception as e:
+            # During a rolling upgrade the volume service may be pinned below
+            # the RPC version that added these methods (ServiceTooOld), and
+            # messaging errors/timeouts also propagate here.  Treat any such
+            # failure as "CBT unavailable" (surfaced as a 409) rather than
+            # letting it become a 500.
+            LOG.info("Changed block tracking is unavailable for volume "
+                     "%(vol)s: %(err)s", {'vol': volume.id, 'err': e})
+            return None
+
+        # get_cbt_extents() identifies snapshots by their backend id
+        # (provider_id).  If the backend never recorded one we cannot ask it
+        # to diff the snapshot, so report CBT unavailable rather than passing
+        # a meaningless ``None`` down to the driver.
+        if target_snapshot.provider_id is None or (
+                base_snapshot is not None and
+                base_snapshot.provider_id is None):
+            LOG.info("Changed block tracking is unavailable for volume "
+                     "%s: snapshot has no backend identifier.", volume.id)
             return None
 
         from_snapshot = base_snapshot.provider_id if base_snapshot else None
-        extents = self.volume_rpcapi.get_cbt_extents(
-            context, volume, from_snapshot, target_snapshot.provider_id)
+        try:
+            extents = self.volume_rpcapi.get_cbt_extents(
+                context, volume, from_snapshot, target_snapshot.provider_id,
+                offset=offset, length=length, marker=marker, limit=limit)
+        except Exception as e:
+            LOG.info("Changed block information is unavailable for volume "
+                     "%(vol)s: %(err)s", {'vol': volume.id, 'err': e})
+            return None
         if extents is None:
             LOG.info("Changed block information is unavailable for volume "
                      "%s.", volume.id)

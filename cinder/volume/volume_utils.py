@@ -1643,3 +1643,77 @@ def log_unsupported_driver_warning(driver):
 def is_all_zero(chunk: bytes) -> bool:
     """Return true if the chunk of bytes is all zeroes."""
     return chunk == bytes(len(chunk))
+
+
+def apply_cbt_window(extents, offset=None, length=None, marker=None,
+                     limit=None):
+    """Clip and paginate a changed-block extent list to a requested window.
+
+    Shared by the changed-blocks REST API and by CBT-capable volume drivers,
+    so that both bound the number of extents crossing Oslo RPC and returned
+    to the caller in exactly the same way.
+
+    ``extents`` is a list of ``{'offset', 'length', 'exists'}`` dicts.
+    Applies, in order:
+
+    * an optional byte window ``[offset, offset + length)`` -- extents are
+      clipped to the window, and any lying fully outside it are dropped;
+    * sorting by ascending ``offset``;
+    * an optional ``marker`` -- only extents starting at or after this byte
+      offset are kept (used to resume a paginated query);
+    * an optional ``limit`` -- at most this many extents are returned.
+
+    :returns: ``(page, next_marker)`` where ``page`` is the windowed list and
+              ``next_marker`` is the byte offset to pass back as ``marker`` on
+              the next request, or ``None`` when no further extents remain.
+    """
+    result = extents
+    if offset is not None or length is not None:
+        start = offset or 0
+        end = (start + length) if length is not None else None
+        windowed = []
+        for extent in result:
+            e_start = extent['offset']
+            e_end = e_start + extent['length']
+            if e_end <= start or (end is not None and e_start >= end):
+                continue
+            new_start = max(e_start, start)
+            new_end = min(e_end, end) if end is not None else e_end
+            windowed.append({'offset': new_start,
+                             'length': new_end - new_start,
+                             'exists': extent['exists']})
+        result = windowed
+
+    result = sorted(result, key=lambda e: e['offset'])
+    if marker is not None:
+        result = [e for e in result if e['offset'] >= marker]
+
+    next_marker = None
+    if limit is not None and len(result) > limit:
+        result = result[:limit]
+        last = result[-1]
+        next_marker = last['offset'] + last['length']
+    return result, next_marker
+
+
+def window_cbt_page(extents, offset=None, length=None, marker=None,
+                    limit=None):
+    """Return the page of extents a CBT driver should send over Oslo RPC.
+
+    CBT-capable ``get_cbt_extents()`` implementations should pass their raw
+    extent list through this helper and return the result verbatim, rather
+    than returning the whole list.  This bounds the number of extents that
+    cross Oslo RPC (and are held in memory on both sides) to the requested
+    page, which is what makes the changed-blocks path safe for large,
+    heavily fragmented volumes.
+
+    It over-fetches a single extent past ``limit`` so that the API layer,
+    which applies the real ``limit`` via :func:`apply_cbt_window`, can tell
+    whether further pages remain.  Driver authors do not need to reason
+    about that detail -- they just return this list.
+
+    :returns: the (windowed, marker-filtered, limit+1-bounded) extent list.
+    """
+    over_fetch = None if limit is None else limit + 1
+    page, _ = apply_cbt_window(extents, offset, length, marker, over_fetch)
+    return page

@@ -3,8 +3,9 @@ features:
   - |
     Added a Changed Block Tracking (CBT) framework for incremental backups
     using chunked backup drivers (Swift, S3, Google, etc.).  Volume drivers
-    that override the new ``BaseVD.get_cbt_extents`` method advertise CBT
-    support over RPC; when an incremental backup has a usable parent
+    that override the new ``BaseVD.get_cbt_extents``,
+    ``create_cbt_snapshot`` and ``delete_cbt_snapshot`` methods advertise
+    CBT support over RPC; when an incremental backup has a usable parent
     reference point the backup manager queries the driver for the changed
     extents and instructs the chunked backup driver to ship only those
     extents instead of scanning and SHA256-hashing the entire volume.  The
@@ -24,8 +25,11 @@ features:
     directly.  The caller supplies an existing ``target_snapshot_id`` and an
     optional ``base_snapshot_id`` (omit it for a full enumeration of
     allocated blocks), plus optional ``offset``/``length`` byte windowing and
-    ``marker``/``limit`` pagination.  Backends that do not support CBT, or
-    snapshots that cannot be compared, result in an HTTP 409 response.
+    ``marker``/``limit`` pagination.  The window is applied by the volume
+    driver, so a large or heavily fragmented changed-block list can be
+    retrieved a page at a time without an oversized response or RPC message.
+    Backends that do not support CBT, or snapshots that cannot be compared,
+    result in an HTTP 409 response.
 upgrade:
   - |
     The ``cinder-volume`` RPC API has been bumped to version ``3.21`` to

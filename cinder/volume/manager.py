@@ -5437,29 +5437,41 @@ class VolumeManager(manager.CleanableManager,
                         message_field.Detail.IMAGE_FORMAT_UNACCEPTABLE)
 
     def supports_cbt(self, context, volume):
-        """Return True if the volume driver implements get_cbt_extents().
+        """Return True only if the driver overrides all three CBT methods.
 
         Called by the backup manager via RPC before attempting a CBT
-        incremental backup.  The default ``BaseVD.get_cbt_extents`` stub
-        always returns ``None``; we therefore consider CBT supported only
-        when the running driver class overrides it.
+        incremental backup.  Changed Block Tracking needs
+        ``create_cbt_snapshot``, ``get_cbt_extents`` and
+        ``delete_cbt_snapshot`` together: a driver that overrides only some
+        of them would advertise support but then fail to establish a
+        reference point or leak reference snapshots.  Each is compared to its
+        ``BaseVD`` stub by class identity (the stubs are always callable, so a
+        callable check is not sufficient).
         """
-        method = getattr(self.driver, 'get_cbt_extents', None)
-        if method is None or not callable(method):
-            return False
-        return (type(self.driver).get_cbt_extents is not
-                driver.BaseVD.get_cbt_extents)
+        cls = type(self.driver)
+        for name in ('create_cbt_snapshot', 'get_cbt_extents',
+                     'delete_cbt_snapshot'):
+            impl = getattr(cls, name, None)
+            base = getattr(driver.BaseVD, name, None)
+            if impl is None or impl is base:
+                return False
+        return True
 
-    def get_cbt_extents(self, context, volume, from_snapshot, to_snapshot):
+    def get_cbt_extents(self, context, volume, from_snapshot, to_snapshot,
+                        offset=None, length=None, marker=None, limit=None):
         """Delegate get_cbt_extents() to the volume driver via RPC.
 
-        Returns ``None`` on any driver failure so the backup manager always
-        receives a clean fallback signal regardless of what the driver
-        raises.
+        The optional ``offset``/``length``/``marker``/``limit`` window is
+        forwarded to the driver so it returns only the requested page of
+        extents.  Returns ``None`` on any driver failure so the backup
+        manager always receives a clean fallback signal regardless of what
+        the driver raises.
         """
         try:
             return self.driver.get_cbt_extents(volume, from_snapshot,
-                                               to_snapshot)
+                                               to_snapshot,
+                                               offset=offset, length=length,
+                                               marker=marker, limit=limit)
         except Exception as e:
             LOG.warning('get_cbt_extents failed for volume %(vol)s, backup '
                         'will fall back to full scan: %(err)s',

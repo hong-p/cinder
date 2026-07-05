@@ -140,8 +140,9 @@ class VolumeAPI(rpc.RPCAPI):
         3.18 - Add reimage method
         3.19 - Add extend_volume_completion method
         3.20 - Add image_snap parameter to reimage method
-        3.21 - Add supports_cbt and get_cbt_extents methods for the
-               Changed Block Tracking incremental backup framework.
+        3.21 - Add supports_cbt, get_cbt_extents, create_cbt_snapshot and
+               delete_cbt_snapshot methods for the Changed Block Tracking
+               incremental backup framework.
     """
 
     RPC_API_VERSION = '3.21'
@@ -563,17 +564,25 @@ class VolumeAPI(rpc.RPCAPI):
         return cctxt.call(ctxt, 'supports_cbt', volume=volume)
 
     @rpc.assert_min_rpc_version('3.21')
-    def get_cbt_extents(self, ctxt, volume, from_snapshot, to_snapshot):
+    def get_cbt_extents(self, ctxt, volume, from_snapshot, to_snapshot,
+                        offset=None, length=None, marker=None, limit=None):
         """Call get_cbt_extents() on the volume host.
 
-        Returns ``None`` on failure so the backup manager can fall back to
-        the existing full-scan SHA256 incremental path.
+        The optional ``offset``/``length``/``marker``/``limit`` window is
+        passed through to the driver so that only the requested page of
+        extents crosses Oslo RPC.  Returns ``None`` on failure so the backup
+        manager can fall back to the existing full-scan SHA256 incremental
+        path.
         """
         cctxt = self._get_cctxt(volume.service_topic_queue, version='3.21')
         return cctxt.call(ctxt, 'get_cbt_extents',
                           volume=volume,
                           from_snapshot=from_snapshot,
-                          to_snapshot=to_snapshot)
+                          to_snapshot=to_snapshot,
+                          offset=offset,
+                          length=length,
+                          marker=marker,
+                          limit=limit)
 
     @rpc.assert_min_rpc_version('3.21')
     def create_cbt_snapshot(self, ctxt, volume, snapshot):

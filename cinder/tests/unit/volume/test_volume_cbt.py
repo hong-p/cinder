@@ -22,10 +22,50 @@ from cinder.volume import driver
 
 
 class _CBTCapableDriver(object):
-    """A stand-in driver class that overrides get_cbt_extents()."""
+    """A stand-in driver that overrides all three CBT methods.
 
-    def get_cbt_extents(self, volume, from_snapshot, to_snapshot):
+    ``supports_cbt`` requires create/get/delete to all be overridden, so a
+    genuinely CBT-capable driver must define all three.
+    """
+
+    def create_cbt_snapshot(self, volume, snapshot):
+        return snapshot
+
+    def get_cbt_extents(self, volume, from_snapshot, to_snapshot,
+                        offset=None, length=None, marker=None, limit=None):
         return []
+
+    def delete_cbt_snapshot(self, volume, snapshot):
+        pass
+
+
+class _PartialCBTDriver(object):
+    """Overrides only two of the three CBT methods.
+
+    Such a driver must NOT be reported as CBT-capable: it would fail to
+    establish a reference point or leak reference snapshots.
+    """
+
+    def create_cbt_snapshot(self, volume, snapshot):
+        return snapshot
+
+    def get_cbt_extents(self, volume, from_snapshot, to_snapshot,
+                        offset=None, length=None, marker=None, limit=None):
+        return []
+
+
+class _NonCBTDriver(object):
+    """A driver that inherits the ``BaseVD`` CBT stubs unchanged.
+
+    ``supports_cbt`` keys off the three CBT methods still being the unmodified
+    ``BaseVD`` stubs, so we borrow them verbatim.  We can't rely on the stock
+    test driver here: some in-tree drivers (e.g. thin LVM) now override them,
+    which would make them correctly advertise CBT support.
+    """
+
+    create_cbt_snapshot = driver.BaseVD.create_cbt_snapshot
+    get_cbt_extents = driver.BaseVD.get_cbt_extents
+    delete_cbt_snapshot = driver.BaseVD.delete_cbt_snapshot
 
 
 class VolumeManagerCBTTestCase(base.BaseVolumeTestCase):
@@ -35,7 +75,8 @@ class VolumeManagerCBTTestCase(base.BaseVolumeTestCase):
         self.volume_obj = {'id': fake.VOLUME_ID}
 
     def test_supports_cbt_false_for_base_driver(self):
-        # The stock test driver does not override BaseVD.get_cbt_extents.
+        # A driver that has not overridden BaseVD.get_cbt_extents.
+        self.volume.driver = _NonCBTDriver()
         self.assertFalse(self.volume.supports_cbt(self.context,
                                                   self.volume_obj))
 
@@ -43,6 +84,14 @@ class VolumeManagerCBTTestCase(base.BaseVolumeTestCase):
         self.volume.driver = _CBTCapableDriver()
         self.assertTrue(self.volume.supports_cbt(self.context,
                                                  self.volume_obj))
+
+    def test_supports_cbt_false_for_partial_override(self):
+        # Overriding only some of the three CBT methods must NOT advertise
+        # support, or the backup manager would fail to establish a reference
+        # point or leak reference snapshots.
+        self.volume.driver = _PartialCBTDriver()
+        self.assertFalse(self.volume.supports_cbt(self.context,
+                                                  self.volume_obj))
 
     def test_supports_cbt_handles_missing_attribute(self):
         # Defensive: a driver object without the method at all.
@@ -59,7 +108,8 @@ class VolumeManagerCBTTestCase(base.BaseVolumeTestCase):
                 self.context, self.volume_obj, 'snap-old', 'snap-new')
         self.assertEqual(extents, result)
         mock_get.assert_called_once_with(self.volume_obj, 'snap-old',
-                                         'snap-new')
+                                         'snap-new', offset=None, length=None,
+                                         marker=None, limit=None)
 
     def test_get_cbt_extents_returns_none_on_driver_error(self):
         with mock.patch.object(self.volume.driver, 'get_cbt_extents',

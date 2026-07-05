@@ -705,6 +705,10 @@ class VolumeRPCAPITestCase(test.RPCAPITestCase):
             volume=self.fake_volume_obj,
             from_snapshot='snap-old',
             to_snapshot='snap-new',
+            offset=None,
+            length=None,
+            marker=None,
+            limit=None,
             retval=[{'offset': 0, 'length': 4096, 'exists': True}],
             version='3.21')
 

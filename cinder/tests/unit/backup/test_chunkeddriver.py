@@ -140,11 +140,12 @@ class FakeCBTVolumeFile(FakeVolumeFile):
     """
 
     def __init__(self, data, extents, reference_point='snap-new',
-                 backend='fake'):
+                 backend='fake', reference_cinder_snapshot_id=None):
         super(FakeCBTVolumeFile, self).__init__(data)
         self._extents = extents
         self._reference_point = reference_point
         self._backend = backend
+        self._reference_cinder_snapshot_id = reference_cinder_snapshot_id
 
     def get_cbt_extents(self):
         return self._extents
@@ -154,6 +155,9 @@ class FakeCBTVolumeFile(FakeVolumeFile):
 
     def get_cbt_backend(self):
         return self._backend
+
+    def get_cbt_reference_cinder_snapshot_id(self):
+        return self._reference_cinder_snapshot_id
 
 
 class ChunkedDriverTestCase(test.TestCase):
@@ -515,6 +519,28 @@ class ChunkedDriverTestCase(test.TestCase):
 
         restore_test.assert_called()
 
+    def test_restore_chain_treats_only_base_as_new(self):
+        # Restoring an incremental chain to a NEW volume must pass
+        # volume_is_new=True only for the base (full) backup applied first;
+        # incrementals layered on top must be written in full (volume_is_new
+        # False) so a region that changed from data to zero overwrites the
+        # base's data instead of being skipped as an all-zero chunk.
+        volume_file = mock.Mock()
+        calls = []
+
+        def fake_restore_v1(backup1, volume_id, metadata, vfile,
+                            volume_is_new, requested):
+            calls.append((backup1.id, volume_is_new))
+
+        self.driver._restore_v1 = fake_restore_v1
+        incr = self._create_backup_db_entry(
+            self.volume, parent_id=self.backup.id)
+        with mock.patch.object(self.driver, 'put_metadata'):
+            self.driver.restore(incr, self.volume, volume_file, True)
+
+        # Base (self.backup) applied first as "new"; incremental is not.
+        self.assertEqual([(self.backup.id, True), (incr.id, False)], calls)
+
     def test_delete_backup(self):
         with mock.patch.object(self.driver, 'delete_object') as mock_delete:
             self.driver.delete_backup(self.backup)
@@ -554,6 +580,76 @@ class ChunkedDriverTestCase(test.TestCase):
 
         mock_sha.assert_not_called()
         mock_meta.assert_called_once()
+
+    def test_write_metadata_sparse_flag(self):
+        # A sparse full records metadata['sparse']; a normal backup does not.
+        obj_writer = TestObjectWriter('', '')
+        with mock.patch.object(self.driver, 'get_object_writer',
+                               return_value=obj_writer):
+            self.driver._write_metadata(self.backup, 'volid', 'c',
+                                        ['obj1'], 'vm', sparse=True)
+        meta = json.loads(obj_writer.written_data.decode('utf-8'))
+        self.assertTrue(meta.get('sparse'))
+
+        obj_writer2 = TestObjectWriter('', '')
+        with mock.patch.object(self.driver, 'get_object_writer',
+                               return_value=obj_writer2):
+            self.driver._write_metadata(self.backup, 'volid', 'c',
+                                        ['obj1'], 'vm')
+        meta2 = json.loads(obj_writer2.written_data.decode('utf-8'))
+        self.assertNotIn('sparse', meta2)
+
+    def test_zero_fill_uncovered(self):
+        # Zeros are written only to the gaps between covered ranges and the
+        # tail, never over the covered (restored) regions.
+        class _Rec(object):
+            def __init__(self):
+                self.writes = []
+                self._pos = 0
+
+            def seek(self, pos):
+                self._pos = pos
+
+            def write(self, data):
+                self.writes.append((self._pos, len(data)))
+                self._pos += len(data)
+
+            def flush(self):
+                pass
+
+        vf = _Rec()
+        self.driver.chunk_size_bytes = 1 << 20
+        metadata_objects = [{'o-1': {'offset': 0, 'length': 4096}},
+                            {'o-2': {'offset': 8192, 'length': 4096}}]
+        self.driver._zero_fill_uncovered(vf, metadata_objects, 16384)
+        # covered: [0,4096) and [8192,12288) -> zero [4096,8192) and
+        # [12288,16384).
+        self.assertEqual([(4096, 4096), (12288, 4096)], vf.writes)
+
+    def test_restore_v1_zero_fills_sparse_full_on_existing_volume(self):
+        metadata = {'objects': [], 'sparse': True}
+        with mock.patch.object(self.driver, '_generate_object_names',
+                               return_value=[]), \
+                mock.patch.object(self.driver,
+                                  '_zero_fill_uncovered') as mock_zero:
+            self.driver._restore_v1(self.backup, self.volume, metadata,
+                                    mock.Mock(), False, self.backup)
+        mock_zero.assert_called_once()
+
+    def test_restore_v1_no_zero_fill_for_new_or_dense(self):
+        # Fresh volume (already zeroed) and non-sparse backups must not
+        # zero-fill.
+        cases = (({'objects': [], 'sparse': True}, True),
+                 ({'objects': []}, False))
+        for metadata, volume_is_new in cases:
+            with mock.patch.object(self.driver, '_generate_object_names',
+                                   return_value=[]), \
+                    mock.patch.object(self.driver,
+                                      '_zero_fill_uncovered') as mock_zero:
+                self.driver._restore_v1(
+                    self.backup, self.volume, metadata,
+                    mock.Mock(), volume_is_new, self.backup)
+            mock_zero.assert_not_called()
 
     def test_backup_cbt_ships_only_changed_existing_extents(self):
         data = b'0123456789'

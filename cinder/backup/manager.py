@@ -49,6 +49,7 @@ from oslo_utils import importutils
 from oslo_utils import timeutils
 from oslo_utils import units
 
+from cinder.backup import chunkeddriver
 from cinder.backup import rpcapi as backup_rpcapi
 from cinder import context
 from cinder import exception
@@ -133,7 +134,8 @@ class CBTVolumeFileWrapper(object):
     enclosing ``with open(device_path)`` context exits.
     """
 
-    def __init__(self, device_file, extents, to_snapshot, cbt_backend):
+    def __init__(self, device_file, extents, to_snapshot, cbt_backend,
+                 reference_cinder_snapshot_id=None):
         """Initialise the wrapper.
 
         :param device_file: Open file object (or ``tpool.Proxy`` wrapping
@@ -152,11 +154,17 @@ class CBTVolumeFileWrapper(object):
         :param cbt_backend: Short string identifying the backend that
                             produced the extents (e.g. ``'ceph'``); stored
                             in the backup's ``cbt_metadata`` document.
+        :param reference_cinder_snapshot_id: Cinder Snapshot id when the
+                            reference point is an *adopted* temp snapshot of
+                            an in-use volume (so its lifecycle is managed
+                            through the snapshot API), or ``None`` for a
+                            driver-created backend-only reference.
         """
         self._file = device_file
         self._extents = extents
         self._to_snapshot = to_snapshot
         self._cbt_backend = cbt_backend
+        self._reference_cinder_snapshot_id = reference_cinder_snapshot_id
 
     def get_cbt_extents(self):
         """Return the pre-fetched list of changed extents.
@@ -175,6 +183,10 @@ class CBTVolumeFileWrapper(object):
         """Return the short backend name to record in cbt_metadata."""
         return self._cbt_backend
 
+    def get_cbt_reference_cinder_snapshot_id(self):
+        """Return the Cinder Snapshot id of an adopted reference, or None."""
+        return self._reference_cinder_snapshot_id
+
     def read(self, length):
         return self._file.read(length)
 
@@ -183,6 +195,15 @@ class CBTVolumeFileWrapper(object):
 
     def tell(self):
         return self._file.tell()
+
+    def __getattr__(self, name):
+        # Stay transparent: delegate any other file operation (flush,
+        # fileno, ...) to the wrapped device file.  Guard ``_file`` itself so
+        # a lookup before __init__ has set it raises AttributeError rather
+        # than recursing.
+        if name == '_file':
+            raise AttributeError(name)
+        return getattr(self._file, name)
 
 
 class BackupManager(manager.SchedulerDependentManager):
@@ -590,6 +611,35 @@ class BackupManager(manager.SchedulerDependentManager):
         All fallback/recovery reasons are logged at ``LOG.warning`` so an
         operator who configured CBT can find them without trawling INFO logs.
         """
+        # For an in-use volume the backup reads from a temp snapshot frozen at
+        # get_backup_device time, not from the live volume.  A CBT reference
+        # taken on the live volume would be a *different* point in time, so a
+        # write between the two points would be shipped stale in this backup
+        # and excluded from the next diff (lost across the chain).  Instead we
+        # *adopt* that same temp snapshot as this backup's reference point: it
+        # is exactly the state the data was read from, so the reference is
+        # consistent by construction.  A temp *clone*
+        # (backup_use_temp_snapshot=False) is not a snapshot we can diff, and a
+        # snapshot backup targets a user-owned snapshot we must not retain, so
+        # for those we skip CBT and let the existing full/SHA path handle them.
+        # Detached ('available') volumes read from the live volume, so no
+        # adoption is needed.
+        temp_snap = None
+        if backup.temp_volume_id or backup.snapshot_id:
+            LOG.info('Skipping CBT for backup %(backup)s: its source is a '
+                     'temp clone or a user snapshot, which cannot serve as an '
+                     'adoptable, consistent CBT reference point.',
+                     {'backup': backup.id})
+            return None
+        if backup.temp_snapshot_id:
+            temp_snap = objects.Snapshot.get_by_id(context,
+                                                   backup.temp_snapshot_id)
+            if not temp_snap.provider_id:
+                LOG.info('Skipping CBT for backup %(backup)s: the temp '
+                         'snapshot has no backend identifier to diff against.',
+                         {'backup': backup.id})
+                return None
+
         try:
             if not self.volume_rpcapi.supports_cbt(context, volume):
                 return None
@@ -603,7 +653,8 @@ class BackupManager(manager.SchedulerDependentManager):
             or 'unknown'
 
         if not backup.parent_id:
-            return self._bootstrap_cbt(context, backup, volume, backend)
+            return self._bootstrap_cbt(context, backup, volume, backend,
+                                       temp_snap=temp_snap)
 
         # Incremental.  Inspect the parent's recorded CBT reference point.
         # Backup.get_by_id always loads the metadata optional field.
@@ -622,7 +673,7 @@ class BackupManager(manager.SchedulerDependentManager):
         # The parent belongs to a CBT chain and has no SHA256 file, so a
         # SHA-diff incremental is impossible.  Try a CBT diff first.
         info = self._incremental_cbt(context, backup, volume, backend,
-                                     cbt_meta_raw)
+                                     cbt_meta_raw, temp_snap=temp_snap)
         if info is not None:
             return info
 
@@ -630,9 +681,12 @@ class BackupManager(manager.SchedulerDependentManager):
         # on the array).  Re-bootstrap a fresh reference point so the chain
         # recovers automatically; this backup will be a full scan.
         superseded = None
+        superseded_cinder_id = None
         try:
-            superseded = jsonutils.loads(cbt_meta_raw).get(
-                'reference_snapshot')
+            parent_meta = jsonutils.loads(cbt_meta_raw)
+            superseded = parent_meta.get('reference_snapshot')
+            superseded_cinder_id = parent_meta.get(
+                'reference_snapshot_cinder_id')
         except (TypeError, ValueError):
             pass
         LOG.warning('CBT incremental for backup %(backup)s could not use the '
@@ -640,33 +694,51 @@ class BackupManager(manager.SchedulerDependentManager):
                     'reference point (this backup will be a full scan).',
                     {'backup': backup.id})
         return self._bootstrap_cbt(context, backup, volume, backend,
-                                   superseded_snapshot=superseded)
+                                   superseded_snapshot=superseded,
+                                   superseded_cinder_id=superseded_cinder_id,
+                                   temp_snap=temp_snap)
 
     def _bootstrap_cbt(self, context, backup, volume, backend,
-                       superseded_snapshot=None):
+                       superseded_snapshot=None, superseded_cinder_id=None,
+                       temp_snap=None):
         """Establish a fresh CBT reference point.
 
         :param superseded_snapshot: an older reference snapshot that this new
             one replaces (set when recovering a chain); it is dropped once
             this backup completes successfully.
+        :param superseded_cinder_id: Cinder Snapshot id of the superseded
+            reference when it is an adopted temp snapshot (else ``None``).
+        :param temp_snap: the in-use volume's temp backup snapshot to *adopt*
+            as the reference point (its point-in-time is what the data is read
+            from), or ``None`` to create a fresh reference on the volume.
         """
-        to_snapshot = self._cbt_snapshot_name(backup)
-        try:
-            ref = self.volume_rpcapi.create_cbt_snapshot(
-                context, volume, to_snapshot)
-        except Exception as e:
-            LOG.warning('create_cbt_snapshot RPC failed for volume '
-                        '%(vol)s, backup %(backup)s will be a plain full '
-                        'backup: %(err)s',
-                        {'vol': volume.id, 'backup': backup.id, 'err': e})
-            return None
-        if not ref:
-            LOG.info('Driver could not establish a CBT reference point for '
-                     'backup %(backup)s; proceeding as a plain full backup',
-                     {'backup': backup.id})
-            return None
-        LOG.info('CBT bootstrap for backup %(backup)s: reference '
-                 'snapshot %(snap)s', {'backup': backup.id, 'snap': ref})
+        ref_cinder_id = None
+        if temp_snap is not None:
+            # Adopt the temp snapshot: it is exactly the point-in-time the
+            # backup data is read from, so no separate reference is created.
+            ref = temp_snap.provider_id
+            ref_cinder_id = temp_snap.id
+            LOG.info('CBT bootstrap for backup %(backup)s: adopting temp '
+                     'snapshot %(snap)s as the reference point',
+                     {'backup': backup.id, 'snap': ref})
+        else:
+            to_snapshot = self._cbt_snapshot_name(backup)
+            try:
+                ref = self.volume_rpcapi.create_cbt_snapshot(
+                    context, volume, to_snapshot)
+            except Exception as e:
+                LOG.warning('create_cbt_snapshot RPC failed for volume '
+                            '%(vol)s, backup %(backup)s will be a plain full '
+                            'backup: %(err)s',
+                            {'vol': volume.id, 'backup': backup.id, 'err': e})
+                return None
+            if not ref:
+                LOG.info('Driver could not establish a CBT reference point '
+                         'for backup %(backup)s; proceeding as a plain full '
+                         'backup', {'backup': backup.id})
+                return None
+            LOG.info('CBT bootstrap for backup %(backup)s: reference '
+                     'snapshot %(snap)s', {'backup': backup.id, 'snap': ref})
         # Try to make even this *full* backup sparse.  Diffing against an
         # empty baseline (from_snapshot=None) asks the driver for the
         # volume's allocation map -- the set of written extents -- so we can
@@ -675,18 +747,29 @@ class BackupManager(manager.SchedulerDependentManager):
         # full diff return None, in which case we fall back to a dense scan
         # of the whole volume (extents=None) while still recording the
         # reference point for the next incremental.
+        # A genuine full backup (no parent) may be made sparse by shipping
+        # only the volume's allocation map.  A *recovery* re-bootstrap
+        # (``backup.parent_id`` set, but the parent's reference was unusable)
+        # must NOT: it stays in the chain with a parent, so restore layers it
+        # on the parent, and a sparse (allocation-map) backup would omit
+        # regions deallocated since the parent -- leaving the parent's stale
+        # data in place on restore.  Force a dense full scan (extents=None) so
+        # it overwrites the whole volume.  (The chunked driver only flags a
+        # backup sparse when it has no parent, so a sparse recovery backup
+        # would not even be zero-filled on restore.)
         extents = None
-        try:
-            extents = self.volume_rpcapi.get_cbt_extents(
-                context, volume, None, ref)
-        except Exception as e:
-            LOG.warning('get_cbt_extents(from_snapshot=None) RPC failed for '
-                        'backup %(backup)s (volume %(vol)s); the full backup '
-                        'will be a dense scan: %(err)s',
-                        {'backup': backup.id, 'vol': volume.id, 'err': e})
+        if not backup.parent_id:
+            try:
+                extents = self.volume_rpcapi.get_cbt_extents(
+                    context, volume, None, ref)
+            except Exception as e:
+                LOG.warning(
+                    'get_cbt_extents(from_snapshot=None) RPC failed for '
+                    'backup %(backup)s (volume %(vol)s); the full backup '
+                    'will be a dense scan: %(err)s',
+                    {'backup': backup.id, 'vol': volume.id, 'err': e})
         if extents is None:
-            LOG.info('No allocation map available for backup %(backup)s; '
-                     'performing a dense full backup while recording a CBT '
+            LOG.info('Dense full backup for %(backup)s while recording a CBT '
                      'reference point', {'backup': backup.id})
             mode = 'bootstrap'
         else:
@@ -698,14 +781,30 @@ class BackupManager(manager.SchedulerDependentManager):
                       'total': volume.size * units.Gi})
             mode = 'bootstrap-sparse'
         return {'mode': mode, 'extents': extents, 'to_snapshot': ref,
-                'backend': backend, 'superseded_snapshot': superseded_snapshot}
+                'reference_cinder_snapshot_id': ref_cinder_id,
+                'backend': backend,
+                'superseded_snapshot': superseded_snapshot,
+                'superseded_cinder_snapshot_id': superseded_cinder_id}
+
+    def _delete_cbt_snapshot_best_effort(self, context, volume, snapshot,
+                                         backup):
+        """Best-effort, never-raising delete of a CBT reference snapshot."""
+        try:
+            self.volume_rpcapi.delete_cbt_snapshot(context, volume, snapshot)
+        except Exception:
+            LOG.warning('Failed to clean up CBT snapshot %(snap)s for backup '
+                        '%(backup)s', {'snap': snapshot, 'backup': backup.id})
 
     def _incremental_cbt(self, context, backup, volume, backend,
-                         cbt_meta_raw):
+                         cbt_meta_raw, temp_snap=None):
         """Fetch the changed extents for a CBT incremental backup.
 
         Returns a CBT plan dict, or ``None`` if the diff cannot run (the
         caller then re-bootstraps the chain).
+
+        :param temp_snap: the in-use volume's temp backup snapshot to *adopt*
+            as this backup's reference point, or ``None`` to create a fresh
+            reference on the volume.
         """
         try:
             cbt_meta = jsonutils.loads(cbt_meta_raw)
@@ -716,6 +815,7 @@ class BackupManager(manager.SchedulerDependentManager):
             return None
 
         from_snapshot = cbt_meta.get('reference_snapshot')
+        from_cinder_id = cbt_meta.get('reference_snapshot_cinder_id')
         # Prefer the parent's recorded backend, fall back to the volume's.
         cbt_backend = cbt_meta.get('cbt_backend') or backend
         if not from_snapshot:
@@ -724,45 +824,58 @@ class BackupManager(manager.SchedulerDependentManager):
                         {'backup': backup.id})
             return None
 
-        # Establish this backup's reference point first, then diff against the
-        # parent's.  Snapshot creation is a discrete step (create_cbt_snapshot)
-        # so that get_cbt_extents stays side-effect-free -- it only diffs two
-        # snapshots that already exist.  This keeps the driver contract shared
-        # with the changed-blocks API, which diffs two pre-existing snapshots.
-        to_snapshot = self._cbt_snapshot_name(backup)
-        try:
-            ref = self.volume_rpcapi.create_cbt_snapshot(
-                context, volume, to_snapshot)
-        except Exception as e:
-            LOG.warning('create_cbt_snapshot RPC failed for backup %(backup)s '
-                        '(volume %(vol)s): %(err)s',
-                        {'backup': backup.id, 'vol': volume.id, 'err': e})
-            extents = None
-        if not ref:
-            LOG.warning('Could not create CBT reference snapshot for backup '
-                        '%(backup)s (volume %(vol)s)',
-                        {'backup': backup.id, 'vol': volume.id})
-            # The reference snapshot we just created is now an orphan; drop it
-            # so a re-bootstrap can start cleanly.
+        # Establish this backup's reference point, then diff against the
+        # parent's.  get_cbt_extents is side-effect-free -- it only diffs two
+        # snapshots that already exist -- so the reference must exist first.
+        #
+        # For an in-use volume we *adopt* the temp backup snapshot as the
+        # reference (its point-in-time is exactly what we read).  Otherwise we
+        # create a fresh reference; ``create_cbt_snapshot`` returns the
+        # *backend* identifier (``ref``), which may differ from the name hint,
+        # and every later step (diff, recorded reference, cleanup) must use
+        # ``ref``, not the hint.
+        ref_cinder_id = None
+        if temp_snap is not None:
+            ref = temp_snap.provider_id
+            ref_cinder_id = temp_snap.id
+        else:
+            name_hint = self._cbt_snapshot_name(backup)
             try:
-                self.volume_rpcapi.delete_cbt_snapshot(
-                    context, volume, to_snapshot)
-            except Exception:
-                LOG.warning('Failed to clean up orphan CBT snapshot for '
-                            'backup %(backup)s', {'backup': backup.id})
-            return None
+                ref = self.volume_rpcapi.create_cbt_snapshot(
+                    context, volume, name_hint)
+            except Exception as e:
+                LOG.warning('create_cbt_snapshot RPC failed for backup '
+                            '%(backup)s (volume %(vol)s): %(err)s',
+                            {'backup': backup.id, 'vol': volume.id, 'err': e})
+                ref = None
+            if not ref:
+                LOG.warning('Could not create CBT reference snapshot for '
+                            'backup %(backup)s (volume %(vol)s)',
+                            {'backup': backup.id, 'vol': volume.id})
+                # Creation failed; best-effort drop by the requested name in
+                # case a partial snapshot exists, then let the caller
+                # re-bootstrap.
+                self._delete_cbt_snapshot_best_effort(context, volume,
+                                                      name_hint, backup)
+                return None
         try:
             extents = self.volume_rpcapi.get_cbt_extents(
-                context, volume, from_snapshot, to_snapshot)
+                context, volume, from_snapshot, ref)
         except Exception as e:
             LOG.warning('get_cbt_extents RPC failed for backup %(backup)s '
                         '(volume %(vol)s): %(err)s',
                         {'backup': backup.id, 'vol': volume.id, 'err': e})
-            return None
+            extents = None
         if extents is None:
             LOG.warning('get_cbt_extents returned None for backup '
                         '%(backup)s (volume %(vol)s)',
                         {'backup': backup.id, 'vol': volume.id})
+            # Only a reference we *created* here is an orphan to drop; an
+            # adopted temp snapshot is still owned by the temp-snapshot
+            # cleanup, so leave it alone to avoid a double delete.
+            if temp_snap is None:
+                self._delete_cbt_snapshot_best_effort(context, volume, ref,
+                                                      backup)
             return None
 
         LOG.info('CBT enabled for backup %(backup)s: %(count)d extents, '
@@ -772,10 +885,15 @@ class BackupManager(manager.SchedulerDependentManager):
                   'size': sum(e['length'] for e in extents),
                   'total': volume.size * units.Gi})
         # The parent's reference snapshot is superseded by this backup's new
-        # one; it is dropped once this backup completes successfully.
+        # one; it is dropped once this backup completes successfully.  Record
+        # the backend identifier (``ref``), which is what the next incremental
+        # will pass back as ``from_snapshot``.
         return {'mode': 'incremental', 'extents': extents,
-                'to_snapshot': to_snapshot, 'backend': cbt_backend,
-                'superseded_snapshot': from_snapshot}
+                'to_snapshot': ref,
+                'reference_cinder_snapshot_id': ref_cinder_id,
+                'backend': cbt_backend,
+                'superseded_snapshot': from_snapshot,
+                'superseded_cinder_snapshot_id': from_cinder_id}
 
     def _wrap_for_backup(self, device_file, cbt_info):
         """Wrap ``device_file`` for the backup driver.
@@ -787,26 +905,77 @@ class BackupManager(manager.SchedulerDependentManager):
         proxied = tpool.Proxy(device_file)
         if cbt_info is None:
             return proxied
-        return CBTVolumeFileWrapper(proxied, cbt_info['extents'],
-                                    cbt_info['to_snapshot'],
-                                    cbt_info['backend'])
+        return CBTVolumeFileWrapper(
+            proxied, cbt_info['extents'], cbt_info['to_snapshot'],
+            cbt_info['backend'],
+            reference_cinder_snapshot_id=cbt_info.get(
+                'reference_cinder_snapshot_id'))
+
+    def _delete_reference_snapshot(self, context, volume, backend_id,
+                                   cinder_id, backup):
+        """Best-effort delete of a CBT reference snapshot; never raises.
+
+        A reference *adopted* from an in-use volume's temp snapshot is a full
+        Cinder Snapshot, deleted via the volume service; a driver-created
+        reference is a backend-only object, deleted via ``delete_cbt_snapshot``
+        (idempotent for an already-absent snapshot).
+        """
+        try:
+            if cinder_id:
+                snap = objects.Snapshot.get_by_id(context, cinder_id)
+                snap.status = fields.SnapshotStatus.DELETING
+                snap.save()
+                self.volume_rpcapi.delete_snapshot(context, snap)
+            elif backend_id and volume is not None:
+                self.volume_rpcapi.delete_cbt_snapshot(context, volume,
+                                                       backend_id)
+        except exception.SnapshotNotFound:
+            pass
+        except Exception as e:
+            LOG.warning('CBT reference snapshot cleanup failed for backup '
+                        '%(backup)s (volume %(vol)s): %(err)s',
+                        {'backup': backup.id, 'vol': volume.id, 'err': e})
+
+    def _release_cbt_reference(self, context, backup):
+        """Delete the CBT reference snapshot recorded on ``backup``.
+
+        Called on backup deletion so the reference point a backup holds is not
+        leaked.  For the tip of a chain this is the live reference; for a
+        backup whose reference was already superseded, the delete is a
+        tolerant no-op (missing snapshot is ignored).
+        """
+        cbt_meta_raw = (backup.metadata or {}).get('cbt_metadata')
+        if not cbt_meta_raw:
+            return
+        try:
+            meta = jsonutils.loads(cbt_meta_raw)
+        except (TypeError, ValueError):
+            return
+        backend_id = meta.get('reference_snapshot')
+        cinder_id = meta.get('reference_snapshot_cinder_id')
+        if not backend_id and not cinder_id:
+            return
+        try:
+            volume = objects.Volume.get_by_id(context, backup.volume_id)
+        except exception.VolumeNotFound:
+            volume = None
+        self._delete_reference_snapshot(context, volume, backend_id,
+                                        cinder_id, backup)
 
     def _cleanup_cbt_snapshots(self, context, volume, backup, cbt_info):
         """Best-effort reference-snapshot cleanup after a backup attempt.
 
-        * On success, any ``superseded_snapshot`` -- the older reference
-          point this backup replaces (the parent's snapshot for an
-          incremental, or the stale one for a recovery re-bootstrap) -- is
-          dropped.  Cinder incremental chains are linear (a new incremental
-          always bases off the latest backup), so the superseded snapshot
-          has no other consumer.
-        * On cancellation or error, the freshly created ``to_snapshot`` is
-          an orphan -- no backup references it -- so it is removed instead.
+        * On success, the ``superseded_snapshot`` -- the older reference point
+          this backup replaces (the parent's for an incremental, or the stale
+          one for a recovery re-bootstrap) -- is dropped.  Cinder incremental
+          chains are linear, so it has no other consumer.
+        * On cancellation or error, a reference this backup *created* here is
+          an orphan and is removed.  A reference *adopted* from a temp
+          snapshot is left alone: it was not adopted (that happens only on
+          success), so the temp-snapshot cleanup still owns and deletes it.
 
-        ``delete_cbt_snapshot`` is contractually idempotent for an
-        already-absent snapshot, so deleting one that was removed out-of-band
-        is harmless.  Never raises: leaking or failing to clean up a snapshot
-        must not fail the backup itself.
+        Never raises: leaking or failing to clean up a snapshot must not fail
+        the backup itself.
         """
         if not cbt_info:
             return
@@ -814,17 +983,16 @@ class BackupManager(manager.SchedulerDependentManager):
                                      fields.BackupStatus.DELETED,
                                      fields.BackupStatus.ERROR)
         if canceled:
-            target = cbt_info.get('to_snapshot')
+            # An adopted temp snapshot is still owned by the temp-snapshot
+            # cleanup on the error path; don't double-delete it here.
+            if cbt_info.get('reference_cinder_snapshot_id'):
+                return
+            self._delete_reference_snapshot(
+                context, volume, cbt_info.get('to_snapshot'), None, backup)
         else:
-            target = cbt_info.get('superseded_snapshot')
-        if not target:
-            return
-        try:
-            self.volume_rpcapi.delete_cbt_snapshot(context, volume, target)
-        except Exception as e:
-            LOG.warning('CBT reference snapshot cleanup failed for backup '
-                        '%(backup)s (volume %(vol)s): %(err)s',
-                        {'backup': backup.id, 'vol': volume.id, 'err': e})
+            self._delete_reference_snapshot(
+                context, volume, cbt_info.get('superseded_snapshot'),
+                cbt_info.get('superseded_cinder_snapshot_id'), backup)
 
     @utils.limit_operations
     def continue_backup(self, context, backup, backup_device):
@@ -856,7 +1024,13 @@ class BackupManager(manager.SchedulerDependentManager):
                         self.message_api.create_from_request_context(
                             context,
                             detail=message_field.Detail.ATTACH_ERROR)
-            cbt_info = self._get_cbt_backup_info(context, backup, volume)
+            # CBT is only consumed by the chunked backup drivers (they ship
+            # the extent list and record the reference point).  Other services
+            # (e.g. Ceph) would read the wrapped device as a plain file and
+            # never record the reference, leaking the created/adopted
+            # reference snapshot -- so only engage CBT for a chunked service.
+            if isinstance(backup_service, chunkeddriver.ChunkedBackupDriver):
+                cbt_info = self._get_cbt_backup_info(context, backup, volume)
 
             try:
                 device_path = attach_info['device']['path']
@@ -920,6 +1094,18 @@ class BackupManager(manager.SchedulerDependentManager):
             # CBT snapshot cleanup here (rather than after the outer try) so
             # it happens on the error path too, where the exception above is
             # re-raised before reaching the tail of this method.
+            cbt_failed = backup.status in (fields.BackupStatus.DELETING,
+                                           fields.BackupStatus.DELETED,
+                                           fields.BackupStatus.ERROR)
+            # On success, *adopt* the temp snapshot that was used both to read
+            # the data and as the CBT reference point: clear temp_snapshot_id
+            # so the temp-snapshot cleanup below does not delete the reference
+            # the next incremental needs.  It is now owned by CBT and deleted
+            # when superseded (or on backup delete).
+            if (not cbt_failed and cbt_info and
+                    cbt_info.get('reference_cinder_snapshot_id')):
+                backup.temp_snapshot_id = None
+                backup.save()
             self._cleanup_cbt_snapshots(context, volume, backup, cbt_info)
             try:
                 self._cleanup_temp_volumes_snapshots_when_backup_created(
@@ -1282,6 +1468,11 @@ class BackupManager(manager.SchedulerDependentManager):
                     self.message_api.create_from_request_context(
                         context,
                         detail=message_field.Detail.BACKUP_DELETE_DRIVER_ERROR)
+
+        # Release the CBT reference snapshot this backup holds (if any) so it
+        # is not leaked when the backup is removed.  Best-effort and tolerant
+        # of an already-absent snapshot.
+        self._release_cbt_reference(context, backup)
 
         # Get reservations
         try:

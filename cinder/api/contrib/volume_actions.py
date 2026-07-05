@@ -388,34 +388,15 @@ class VolumeActionsController(wsgi.Controller):
 
     @staticmethod
     def _window_changed_blocks(extents, offset, length, marker, limit):
-        """Apply optional byte window + marker/limit pagination to extents."""
-        result = extents
-        if offset is not None or length is not None:
-            start = offset or 0
-            end = (start + length) if length is not None else None
-            windowed = []
-            for extent in result:
-                e_start = extent['offset']
-                e_end = e_start + extent['length']
-                if e_end <= start or (end is not None and e_start >= end):
-                    continue
-                new_start = max(e_start, start)
-                new_end = min(e_end, end) if end is not None else e_end
-                windowed.append({'offset': new_start,
-                                 'length': new_end - new_start,
-                                 'exists': extent['exists']})
-            result = windowed
+        """Apply the byte window + marker/limit pagination to extents.
 
-        result = sorted(result, key=lambda e: e['offset'])
-        if marker is not None:
-            result = [e for e in result if e['offset'] >= marker]
-
-        next_marker = None
-        if limit is not None and len(result) > limit:
-            result = result[:limit]
-            last = result[-1]
-            next_marker = last['offset'] + last['length']
-        return result, next_marker
+        The window is normally applied by the driver (so only a page crosses
+        Oslo RPC); this re-applies it as an idempotent safety net -- a driver
+        that ignores the window still yields a correctly paginated result --
+        and computes the ``next_marker`` for the response.
+        """
+        return volume_utils.apply_cbt_window(extents, offset, length,
+                                             marker, limit)
 
     @wsgi.Controller.api_version(mv.LIST_CHANGED_BLOCKS)
     @wsgi.action('os-list_changed_blocks')
@@ -437,6 +418,10 @@ class VolumeActionsController(wsgi.Controller):
         params = body['os-list_changed_blocks']
         base_id = params.get('base_snapshot_id')
         target_id = params['target_snapshot_id']
+        offset = params.get('offset')
+        length = params.get('length')
+        marker = params.get('marker')
+        limit = params.get('limit')
 
         base_snapshot = (self.volume_api.get_snapshot(context, base_id)
                          if base_id else None)
@@ -444,7 +429,8 @@ class VolumeActionsController(wsgi.Controller):
 
         try:
             extents = self.volume_api.get_changed_blocks(
-                context, volume, base_snapshot, target_snapshot)
+                context, volume, base_snapshot, target_snapshot,
+                offset=offset, length=length, marker=marker, limit=limit)
         except exception.InvalidSnapshot as error:
             raise webob.exc.HTTPBadRequest(explanation=error.msg)
 
@@ -456,8 +442,7 @@ class VolumeActionsController(wsgi.Controller):
             raise webob.exc.HTTPConflict(explanation=msg)
 
         changed_blocks, next_marker = self._window_changed_blocks(
-            extents, params.get('offset'), params.get('length'),
-            params.get('marker'), params.get('limit'))
+            extents, offset, length, marker, limit)
         return {'changed_blocks': changed_blocks,
                 'changed_blocks_next_marker': next_marker}
 

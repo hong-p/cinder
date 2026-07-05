@@ -1532,12 +1532,20 @@ class RBDDriver(driver.CloneableImageVD, driver.MigrateVD,
         with RADOSClient(self) as client:
             self._delete_volume(volume, client)
 
-    def create_snapshot(self, snapshot: Snapshot) -> None:
-        """Creates an RBD snapshot."""
+    def create_snapshot(self, snapshot: Snapshot) -> dict[str, str]:
+        """Creates an RBD snapshot.
+
+        Returns a model update exposing the backend snapshot name as the
+        snapshot's ``provider_id``.  The changed-blocks REST API identifies
+        snapshots to :meth:`get_cbt_extents` by ``provider_id``, so an
+        ordinary RBD snapshot must publish one; for RBD the backend snap name
+        is the identifier and is what ``get_cbt_extents`` accepts back.
+        """
         with RBDVolumeProxy(self, snapshot.volume_name) as volume:
             snap = snapshot.name
             volume.create_snap(snap)
             volume.protect_snap(snap)
+        return {'provider_id': snap}
 
     def delete_snapshot(self, snapshot: Snapshot) -> None:
         """Deletes an RBD snapshot."""
@@ -1584,7 +1592,16 @@ class RBDDriver(driver.CloneableImageVD, driver.MigrateVD,
     def create_cbt_snapshot(self,
                             volume: Volume,
                             snapshot: str) -> Optional[str]:
-        """Create an RBD snapshot to serve as a CBT reference point."""
+        """Create an RBD snapshot to serve as a CBT reference point.
+
+        ``snapshot`` is a *name hint* from the backup manager.  For RBD the
+        backend snapshot is created under that name, and the returned value
+        is the *backend identifier* that :meth:`get_cbt_extents` and
+        :meth:`delete_cbt_snapshot` will accept back -- for RBD the snap name
+        and the identifier are one and the same, so returning the name is
+        correct.  Returns ``None`` on any failure rather than raising, so the
+        backup falls back to a plain full backup with no CBT metadata.
+        """
         try:
             with RBDVolumeProxy(self, volume.name) as rbd_image:
                 rbd_image.create_snap(snapshot)
@@ -1598,11 +1615,19 @@ class RBDDriver(driver.CloneableImageVD, driver.MigrateVD,
     def delete_cbt_snapshot(self,
                             volume: Volume,
                             snapshot: str) -> None:
-        """Best-effort removal of an RBD CBT reference snapshot."""
+        """Best-effort removal of an RBD CBT reference snapshot.
+
+        ``snapshot`` is the *backend identifier* returned by
+        :meth:`create_cbt_snapshot` (for RBD, the snap name).  The removal is
+        idempotent: an already-absent image or snapshot is treated as
+        success and never raised.  Depending on the librbd version a missing
+        snap name surfaces as ``ImageNotFound`` or ``ObjectNotFound``, so we
+        tolerate both.
+        """
         try:
             with RBDVolumeProxy(self, volume.name) as rbd_image:
                 rbd_image.remove_snap(snapshot)
-        except self.rbd.ImageNotFound:
+        except (self.rbd.ImageNotFound, self.rbd.ObjectNotFound):
             # Already absent: treat as success (idempotent contract).
             pass
         except self.rbd.Error:
@@ -1613,30 +1638,72 @@ class RBDDriver(driver.CloneableImageVD, driver.MigrateVD,
     def get_cbt_extents(self,
                         volume: Volume,
                         from_snapshot: Optional[str],
-                        to_snapshot: str) -> Optional[list[dict]]:
-        """Return list of changed extents between two snapshots.
+                        to_snapshot: Optional[str],
+                        offset: Optional[int] = None,
+                        length: Optional[int] = None,
+                        marker: Optional[int] = None,
+                        limit: Optional[int] = None) -> Optional[list[dict]]:
+        """Return list of changed extents between two snapshots of a volume.
 
-        Both from_snapshot and to_snapshot must already exist (created via
-        create_cbt_snapshot), except from_snapshot may be None to request
-        the volume's allocation map instead of a diff between two points.
-        Uses rbd_image.diff_iterate() to find changed blocks; passing
-        from_snapshot=None straight through to diff_iterate() already
-        gives this "diff against an empty image" behavior, so no special
-        casing is needed here. Adjacent extents of the same exists value
-        are merged to minimize the size of the returned list.
+        Both ``from_snapshot`` and ``to_snapshot`` must already exist
+        (created via :meth:`create_cbt_snapshot`, or an ordinary snapshot's
+        ``provider_id``); this call creates nothing.  ``from_snapshot`` may
+        be ``None`` to request the volume's allocation map (a sparse full
+        backup) instead of a diff between two points.
 
-        Returns None on any failure so the backup manager can fall back
-        to a plain full backup, rather than a partial/guessed diff.
+        The image is opened as of ``to_snapshot`` and
+        ``rbd_image.diff_iterate(start, scan_len, from_snapshot, cb)`` finds
+        the changed blocks.  The requested byte window
+        (``offset``/``length``) is pushed down into that call so Ceph does
+        not scan the whole volume: ``start = offset or 0`` and
+        ``scan_len = min(length, size - start)`` (or ``size - start`` when no
+        ``length``).  If ``start`` is at or past the image size the diff is
+        empty.
+
+        exists-flag mapping (the data-to-zero rule from the BaseVD
+        contract):
+
+        * When ``from_snapshot`` is not ``None`` (incremental diff), *every*
+          extent diff_iterate reports is a change that must be shipped --
+          including a discard, which Ceph reports with ``exists=False`` but
+          which represents data->zero.  We therefore record ``exists=True``
+          for all reported extents in this mode.
+        * When ``from_snapshot`` is ``None`` (allocation map) the reported
+          ``exists`` flag is kept as-is (``True`` = allocated; unallocated
+          holes are simply not reported).
+
+        Adjacent extents of the same ``exists`` value are consolidated on the
+        recorded values, then the result is passed through
+        :func:`cinder.volume.volume_utils.window_cbt_page` for exact clipping
+        to the requested window (diff_iterate results are object-aligned and
+        may overhang it), ``marker`` filtering and the ``limit`` + 1 page
+        bound.
+
+        Returns ``None`` on any failure -- including a missing/``None``
+        ``to_snapshot`` -- so the backup manager falls back to a plain full
+        backup rather than a partial/guessed diff, and never raises.
         """
+        # Contract: never raise, never guess -- a missing target snapshot
+        # means we cannot produce a diff, so signal fallback.
+        if to_snapshot is None:
+            return None
+
+        incremental = from_snapshot is not None
         extents: list[dict] = []
 
-        def iter_cb(offset: int, length: int, exists: bool) -> None:
-            if (extents and extents[-1]['exists'] == exists and
-                    extents[-1]['offset'] + extents[-1]['length'] == offset):
-                extents[-1]['length'] += length
+        def iter_cb(ext_offset: int, ext_length: int, ext_exists: bool) \
+                -> None:
+            # In incremental mode a discard (exists=False) is still a change
+            # to ship (data->zero), so record every reported extent as
+            # exists=True; in allocation-map mode keep the reported flag.
+            recorded = True if incremental else ext_exists
+            if (extents and extents[-1]['exists'] == recorded and
+                    extents[-1]['offset'] + extents[-1]['length']
+                    == ext_offset):
+                extents[-1]['length'] += ext_length
             else:
-                extents.append({'offset': offset, 'length': length,
-                                'exists': exists})
+                extents.append({'offset': ext_offset, 'length': ext_length,
+                                'exists': recorded})
 
         try:
             # Open the image as of to_snapshot so diff_iterate(from_snapshot)
@@ -1644,8 +1711,19 @@ class RBDDriver(driver.CloneableImageVD, driver.MigrateVD,
             # without needing to create to_snapshot here.
             with RBDVolumeProxy(self, volume.name,
                                snapshot=to_snapshot) as rbd_image:
-                rbd_image.diff_iterate(0, rbd_image.size(), from_snapshot,
-                                       iter_cb)
+                size = rbd_image.size()
+                start = offset or 0
+                if start >= size:
+                    # Window lies entirely past the end of the image: no
+                    # extents, but still run it through the helper so marker/
+                    # limit semantics are uniform.
+                    scan_len = 0
+                else:
+                    remaining = size - start
+                    scan_len = (min(length, remaining)
+                                if length is not None else remaining)
+                    rbd_image.diff_iterate(start, scan_len, from_snapshot,
+                                           iter_cb)
         except self.rbd.Error:
             LOG.exception("Failed to compute CBT extents for volume "
                           "%(vol)s between %(from_snap)s and %(to_snap)s.",
@@ -1653,7 +1731,8 @@ class RBDDriver(driver.CloneableImageVD, driver.MigrateVD,
                            'to_snap': to_snapshot})
             return None
 
-        return extents
+        return volume_utils.window_cbt_page(extents, offset, length,
+                                            marker, limit)
 
     def snapshot_revert_use_temp_snapshot(self) -> bool:
         """Disable the use of a temporary snapshot on revert."""
