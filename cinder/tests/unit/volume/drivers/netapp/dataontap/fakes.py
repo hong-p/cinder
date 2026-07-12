@@ -190,6 +190,10 @@ LUN_METADATA_WITH_SPACE_ALLOCATION = {
     'Qtree': None,
     'Volume': POOL_NAME,
 }
+# ONTAP 9.15.1 is the first version that enables LUN space-allocation
+# by default; 9.14.0 represents any older version.
+ONTAP_VERSION_SPACE_ALLOC_DISABLED = (9, 14, 0)
+ONTAP_VERSION_SPACE_ALLOC_ENABLED = (9, 15, 1)
 NAMESPACE_METADATA = {
     'OsType': None,
     'Path': PATH_NAMESPACE,

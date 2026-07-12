@@ -1,0 +1,11 @@
+---
+fixes:
+  - |
+    NetApp ONTAP block driver: Fixed cloned volumes (create volume from
+    snapshot and create cloned volume) ignoring the LUN space-allocation
+    setting. ONTAP does not propagate the space-allocation setting of the
+    source LUN to a new LUN clone, so cloned volumes always had
+    space-allocation disabled. The driver now applies the
+    ``netapp:space_allocation`` extra spec, or the ONTAP version-based
+    default when the extra spec is not set, to cloned LUNs the same way
+    it does when creating blank volumes.

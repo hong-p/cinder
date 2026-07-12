@@ -2359,6 +2359,40 @@ class NetAppRestCmodeClientTestCase(test.TestCase):
             '/storage/luns', 'post', body=expected_body)
 
     @ddt.data(True, False)
+    def test_clone_lun_space_allocation(self, space_allocation):
+        self.client.vserver = fake.VSERVER_NAME
+
+        expected_body = {
+            'svm': {
+                'name': fake.VSERVER_NAME
+            },
+            'name': f'/vol/{fake.VOLUME_NAME}/{fake.SNAPSHOT_NAME}',
+            'clone': {
+                'source': {
+                    'name': f'/vol/{fake.VOLUME_NAME}/{fake.LUN_NAME}',
+                }
+            },
+            'space': {
+                'guarantee': {
+                    'requested': True,
+                },
+                'scsi_thin_provisioning_support_enabled': space_allocation,
+            }
+        }
+
+        mock_send_request = self.mock_object(
+            self.client, 'send_request', return_value=None)
+        self.mock_object(self.client, '_validate_qos_policy_group')
+
+        self.client.clone_lun(
+            volume=fake.VOLUME_NAME, name=fake.LUN_NAME,
+            new_name=fake.SNAPSHOT_NAME,
+            space_allocation=space_allocation)
+
+        mock_send_request.assert_called_once_with(
+            '/storage/luns', 'post', body=expected_body)
+
+    @ddt.data(True, False)
     def test_destroy_lun(self, force=True):
         path = f'/vol/{fake_client.VOLUME_NAME}/{fake_client.FILE_NAME}'
 

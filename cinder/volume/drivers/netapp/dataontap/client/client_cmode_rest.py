@@ -1752,7 +1752,7 @@ class RestClient(object, metaclass=volume_utils.TraceWrapperMetaclass):
     def clone_lun(self, volume, name, new_name, space_reserved='true',
                   qos_policy_group_name=None, src_block=0, dest_block=0,
                   block_count=0, source_snapshot=None, is_snapshot=False,
-                  qos_policy_group_is_adaptive=False):
+                  qos_policy_group_is_adaptive=False, space_allocation=None):
         """Clones lun on vserver."""
         LOG.debug('Cloning lun - volume: %(volume)s, name: %(name)s, '
                   'new_name: %(new_name)s, space_reserved: %(space_reserved)s,'
@@ -1791,6 +1791,12 @@ class RestClient(object, metaclass=volume_utils.TraceWrapperMetaclass):
                 }
             }
         }
+
+        if space_allocation is not None:
+            # ONTAP does not propagate the space-allocation setting of the
+            # source LUN to a new LUN clone, so it must be set explicitly.
+            body['space']['scsi_thin_provisioning_support_enabled'] = (
+                space_allocation)
 
         if qos_policy_group_name:
             body['qos_policy'] = {'name': qos_policy_group_name}

@@ -374,7 +374,7 @@ class NetAppBlockStorageCmodeLibraryTestCase(test.TestCase):
             'fakeLUN', 'fakeLUN', 'newFakeLUN', 'false', block_count=0,
             dest_block=0, src_block=0, qos_policy_group_name=None,
             qos_policy_group_is_adaptive=False, source_snapshot=None,
-            is_snapshot=False)
+            is_snapshot=False, space_allocation=None)
 
     def test_clone_lun_blocks(self):
         """Test for when clone lun is passed block information."""
@@ -398,7 +398,7 @@ class NetAppBlockStorageCmodeLibraryTestCase(test.TestCase):
             block_count=block_count, dest_block=dest_block,
             src_block=src_block, qos_policy_group_name=None,
             qos_policy_group_is_adaptive=False,
-            source_snapshot=None, is_snapshot=False)
+            source_snapshot=None, is_snapshot=False, space_allocation=None)
 
     def test_clone_lun_no_space_reservation(self):
         """Test for when space_reservation is not passed."""
@@ -417,7 +417,7 @@ class NetAppBlockStorageCmodeLibraryTestCase(test.TestCase):
             'fakeLUN', 'fakeLUN', 'newFakeLUN', 'false', block_count=0,
             dest_block=0, src_block=0, qos_policy_group_name=None,
             qos_policy_group_is_adaptive=False,
-            source_snapshot=None, is_snapshot=True)
+            source_snapshot=None, is_snapshot=True, space_allocation=None)
 
     def test_clone_lun_busy_exception(self):
         """Test for when clone lun is throwing device busy error."""
@@ -441,7 +441,7 @@ class NetAppBlockStorageCmodeLibraryTestCase(test.TestCase):
             'fakeLUN', 'fakeLUN', 'newFakeLUN', 'true', block_count=0,
             dest_block=0, src_block=0, qos_policy_group_name=None,
             qos_policy_group_is_adaptive=False,
-            source_snapshot=None, is_snapshot=True)
+            source_snapshot=None, is_snapshot=True, space_allocation=None)
 
     def test__retry_clone_lun_success(self):
         self.library.zapi_client = mock.Mock()
@@ -454,7 +454,7 @@ class NetAppBlockStorageCmodeLibraryTestCase(test.TestCase):
             'fakeSourceLUN', 'fakeLUN', 'newFakeLUN', 'false', block_count=0,
             dest_block=0, src_block=0, qos_policy_group_name=None,
             qos_policy_group_is_adaptive=False, source_snapshot=None,
-            is_snapshot=False)
+            is_snapshot=False, space_allocation=None)
 
     def test_retry_clone_lun_failure(self):
         self.library.zapi_client = mock.Mock()

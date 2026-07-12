@@ -130,7 +130,8 @@ class NetAppBlockStorageLibraryTestCase(test.TestCase):
         self.mock_object(self.library, '_add_lun_to_table')
         self.mock_object(self.library, '_mark_qos_policy_group_for_deletion')
         self.mock_object(self.library, '_get_volume_model_update')
-        self.zapi_client.get_ontap_version.return_value = (9, 14, 0)
+        self.zapi_client.get_ontap_version.return_value = (
+            fake.ONTAP_VERSION_SPACE_ALLOC_DISABLED)
 
         self.library.create_volume(fake.VOLUME)
 
@@ -160,7 +161,8 @@ class NetAppBlockStorageLibraryTestCase(test.TestCase):
         self.mock_object(self.library, '_add_lun_to_table')
         self.mock_object(self.library, '_mark_qos_policy_group_for_deletion')
         self.mock_object(self.library, '_get_volume_model_update')
-        self.zapi_client.get_ontap_version.return_value = (9, 14, 0)
+        self.zapi_client.get_ontap_version.return_value = (
+            fake.ONTAP_VERSION_SPACE_ALLOC_DISABLED)
 
         self.library.create_volume(fake.VOLUME)
 
@@ -252,7 +254,8 @@ class NetAppBlockStorageLibraryTestCase(test.TestCase):
         self.mock_object(self.library, '_add_lun_to_table')
         self.mock_object(self.library, '_mark_qos_policy_group_for_deletion')
         self.mock_object(self.library, '_get_volume_model_update')
-        self.zapi_client.get_ontap_version.return_value = (9, 14, 0)
+        self.zapi_client.get_ontap_version.return_value = (
+            fake.ONTAP_VERSION_SPACE_ALLOC_DISABLED)
 
         self.library.create_volume(fake.VOLUME)
 
@@ -277,7 +280,8 @@ class NetAppBlockStorageLibraryTestCase(test.TestCase):
         self.mock_object(self.library, '_add_lun_to_table')
         self.mock_object(self.library, '_mark_qos_policy_group_for_deletion')
         self.mock_object(self.library, '_get_volume_model_update')
-        self.zapi_client.get_ontap_version.return_value = (9, 15, 1)
+        self.zapi_client.get_ontap_version.return_value = (
+            fake.ONTAP_VERSION_SPACE_ALLOC_ENABLED)
 
         self.library.create_volume(fake.VOLUME)
 
@@ -311,7 +315,8 @@ class NetAppBlockStorageLibraryTestCase(test.TestCase):
                          return_value=fake.QOS_POLICY_GROUP_INFO)
         self.mock_object(self.library, '_create_lun', side_effect=Exception)
         self.mock_object(self.library, '_mark_qos_policy_group_for_deletion')
-        self.zapi_client.get_ontap_version.return_value = (9, 14, 0)
+        self.zapi_client.get_ontap_version.return_value = (
+            fake.ONTAP_VERSION_SPACE_ALLOC_DISABLED)
 
         self.assertRaises(exception.VolumeBackendAPIException,
                           self.library.create_volume, fake.VOLUME)
@@ -1562,7 +1567,8 @@ class NetAppBlockStorageLibraryTestCase(test.TestCase):
             fake.CLONE_SOURCE_NAME, fake.CLONE_DESTINATION_NAME,
             space_reserved='false',
             qos_policy_group_name=fake.QOS_POLICY_GROUP_NAME,
-            qos_policy_group_is_adaptive=False)
+            qos_policy_group_is_adaptive=False,
+            space_allocation=True)
         self.library._extend_volume.assert_called_once_with(
             fake.CLONE_DESTINATION, fake.CLONE_DESTINATION_SIZE,
             fake.QOS_POLICY_GROUP_NAME)
@@ -1593,13 +1599,51 @@ class NetAppBlockStorageLibraryTestCase(test.TestCase):
             fake.CLONE_SOURCE_NAME, fake.CLONE_DESTINATION_NAME,
             space_reserved='true',
             qos_policy_group_name=fake.QOS_POLICY_GROUP_NAME,
-            qos_policy_group_is_adaptive=False)
+            qos_policy_group_is_adaptive=False,
+            space_allocation=True)
         self.library._extend_volume.assert_called_once_with(
             fake.CLONE_DESTINATION, fake.CLONE_DESTINATION_SIZE,
             fake.QOS_POLICY_GROUP_NAME)
         self.assertEqual(1, self.library.delete_volume.call_count)
         self.assertEqual(1, self.library.
                          _mark_qos_policy_group_for_deletion.call_count)
+
+    @ddt.data((fake.ONTAP_VERSION_SPACE_ALLOC_DISABLED, False),
+              (fake.ONTAP_VERSION_SPACE_ALLOC_ENABLED, True))
+    @ddt.unpack
+    def test_clone_source_to_destination_space_allocation_default(
+            self, ontap_version, expected_space_allocation):
+        """No extra spec → space_allocation follows the ONTAP default."""
+        self.mock_object(na_utils, 'get_volume_extra_specs',
+                         return_value={})
+        self.mock_object(self.library, '_setup_qos_for_volume',
+                         return_value=fake.QOS_POLICY_GROUP_INFO)
+        self.mock_object(self.library, '_clone_lun')
+        self.mock_object(self.library, '_extend_volume')
+        self.mock_object(self.library, 'delete_volume')
+        self.mock_object(self.library, '_mark_qos_policy_group_for_deletion')
+        self.mock_object(self.library, '_get_volume_model_update',
+                         return_value={'key': 'value'})
+        self.library.lun_space_reservation = 'false'
+        self.zapi_client.get_ontap_version.return_value = ontap_version
+
+        self.library._clone_source_to_destination(
+            fake.CLONE_SOURCE, fake.CLONE_DESTINATION)
+
+        self.library._clone_lun.assert_called_once_with(
+            fake.CLONE_SOURCE_NAME, fake.CLONE_DESTINATION_NAME,
+            space_reserved='false',
+            qos_policy_group_name=fake.QOS_POLICY_GROUP_NAME,
+            qos_policy_group_is_adaptive=False,
+            space_allocation=expected_space_allocation)
+
+    def test_get_space_allocation_extra_spec_skips_version_lookup(self):
+        """Explicit extra spec must not trigger an ONTAP version lookup."""
+        space_allocation = self.library._get_space_allocation(
+            {'netapp:space_allocation': '<is> False'})
+
+        self.assertFalse(space_allocation)
+        self.zapi_client.get_ontap_version.assert_not_called()
 
     def test_create_lun(self):
         self.assertRaises(NotImplementedError, self.library._create_lun,

@@ -872,6 +872,46 @@ class NetAppCmodeClientTestCase(test.TestCase):
                               block_count=bc)
         self.assertEqual(2, self.connection.invoke_successfully.call_count)
 
+    def test_clone_lun_space_allocation_no_change_needed(self):
+        """Cloned LUN already has the requested space-allocation value."""
+        self.mock_object(self.client, 'get_lun_by_args',
+                         return_value=[{'SpaceAllocated': 'true'}])
+
+        self.client.clone_lun('volume', 'fakeLUN', 'newFakeLUN',
+                              space_allocation=True)
+
+        self.client.get_lun_by_args.assert_called_once_with(
+            path='/vol/volume/newFakeLUN')
+        # Only the clone-create call, no offline/modify/online calls.
+        self.assertEqual(1, self.connection.invoke_successfully.call_count)
+
+    def test_clone_lun_space_allocation_change_needed(self):
+        """Cloned LUN space-allocation differs from the requested value."""
+        self.mock_object(self.client, 'get_lun_by_args',
+                         return_value=[{'SpaceAllocated': 'false'}])
+
+        self.client.clone_lun('volume', 'fakeLUN', 'newFakeLUN',
+                              space_allocation=True)
+
+        path = '/vol/volume/newFakeLUN'
+        expected_calls = [
+            mock.call(netapp_api.NaElement.create_node_with_children(
+                'clone-create', **{
+                    'volume': 'volume',
+                    'source-path': 'fakeLUN',
+                    'destination-path': 'newFakeLUN',
+                    'space-reserve': 'true'}), True),
+            mock.call(netapp_api.NaElement.create_node_with_children(
+                'lun-offline', **{'path': path}), True),
+            mock.call(netapp_api.NaElement.create_node_with_children(
+                'lun-set-space-alloc', **{
+                    'path': path, 'enable': 'true'}), True),
+            mock.call(netapp_api.NaElement.create_node_with_children(
+                'lun-online', **{'path': path}), True),
+        ]
+        self.connection.invoke_successfully.assert_has_calls(expected_calls)
+        self.assertEqual(4, self.connection.invoke_successfully.call_count)
+
     def test_get_lun_by_args(self):
         response = netapp_api.NaElement(
             etree.XML("""<results status="passed">

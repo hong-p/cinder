@@ -695,7 +695,7 @@ class Client(client_base.Client, metaclass=volume_utils.TraceWrapperMetaclass):
     def clone_lun(self, volume, name, new_name, space_reserved='true',
                   qos_policy_group_name=None, src_block=0, dest_block=0,
                   block_count=0, source_snapshot=None, is_snapshot=False,
-                  qos_policy_group_is_adaptive=False):
+                  qos_policy_group_is_adaptive=False, space_allocation=None):
         self._validate_qos_policy_group(qos_policy_group_is_adaptive)
 
         # ONTAP handles only 128 MB per call as of v9.1
@@ -751,6 +751,45 @@ class Client(client_base.Client, metaclass=volume_utils.TraceWrapperMetaclass):
                     dest_block += int(block_count)
                 clone_create.add_child_elem(block_ranges)
             self.connection.invoke_successfully(clone_create, True)
+
+        if space_allocation is not None:
+            self._ensure_lun_space_allocation(volume, new_name,
+                                              space_allocation)
+
+    def _ensure_lun_space_allocation(self, volume, lun_name,
+                                     space_allocation):
+        """Ensures the LUN space-allocation setting matches the request.
+
+        ONTAP does not propagate the space-allocation setting of the
+        source LUN to a new LUN clone, and clone-create cannot set it,
+        so it must be adjusted after cloning. Older ONTAP versions
+        require the LUN to be offline to change the setting; the LUN
+        was just cloned and is not mapped yet, so a brief
+        offline/online cycle is safe.
+        """
+        path = '/vol/%s/%s' % (volume, lun_name)
+        desired = str(space_allocation).lower()
+
+        luns = self.get_lun_by_args(path=path)
+        if luns and luns[0]['SpaceAllocated'] == desired:
+            return
+
+        self._set_lun_state(path, 'offline')
+        try:
+            lun_set_space_alloc = (
+                netapp_api.NaElement.create_node_with_children(
+                    'lun-set-space-alloc', **{
+                        'path': path,
+                        'enable': desired}))
+            self.connection.invoke_successfully(lun_set_space_alloc, True)
+        finally:
+            self._set_lun_state(path, 'online')
+
+    def _set_lun_state(self, path, state):
+        """Brings a LUN online or takes it offline."""
+        lun_state = netapp_api.NaElement.create_node_with_children(
+            'lun-%s' % state, **{'path': path})
+        self.connection.invoke_successfully(lun_state, True)
 
     def start_file_copy(self, file_name, dest_ontap_volume,
                         src_ontap_volume=None,

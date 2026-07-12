@@ -227,6 +227,17 @@ class NetAppBlockStorageLibrary(
         metadata = self._get_lun_attr(name, 'metadata') or dict()
         return metadata.get('Volume', None)
 
+    def _get_space_allocation(self, extra_specs):
+        """Gets the space-allocation setting for a new or cloned LUN."""
+        space_allocation_spec = extra_specs.get('netapp:space_allocation')
+        if space_allocation_spec is not None:
+            return volume_utils.is_boolean_str(space_allocation_spec)
+        ontap_version = self.zapi_client.get_ontap_version(cached=True)
+        # ONTAP 9.15.1+ enables space-allocation by default for new LUNs
+        # Ref: https://docs.netapp.com/us-en/ontap/release-notes/
+        #      defaults-limits.html
+        return ontap_version >= (9, 15, 1)
+
     def create_volume(self, volume):
         """Driver entry point for creating a new volume (Data ONTAP LUN)."""
 
@@ -241,19 +252,7 @@ class NetAppBlockStorageLibrary(
 
         extra_specs = na_utils.get_volume_extra_specs(volume)
 
-        ontap_version = self.zapi_client.get_ontap_version(cached=True)
-        space_allocation_spec = extra_specs.get('netapp:space_allocation')
-        if space_allocation_spec is not None:
-            space_allocation = volume_utils.is_boolean_str(
-                space_allocation_spec
-            )
-        elif ontap_version >= (9, 15, 1):
-            # ONTAP 9.15.1+ enables space-allocation by default for new LUNs
-            # Ref: https://docs.netapp.com/us-en/ontap/release-notes/
-            #      defaults-limits.html
-            space_allocation = True
-        else:
-            space_allocation = False
+        space_allocation = self._get_space_allocation(extra_specs)
         LOG.debug('create_volume space_allocation %r', space_allocation)
         lun_name = volume['name']
 
@@ -407,12 +406,17 @@ class NetAppBlockStorageLibrary(
             or na_utils.is_qos_policy_group_spec_adaptive
             (qos_policy_group_info))
 
+        space_allocation = self._get_space_allocation(extra_specs)
+        LOG.debug('_clone_source_to_destination space_allocation %r',
+                  space_allocation)
+
         try:
             self._clone_lun(
                 source_name, destination_name,
                 space_reserved=self.lun_space_reservation,
                 qos_policy_group_name=qos_policy_group_name,
-                qos_policy_group_is_adaptive=qos_policy_group_is_adaptive)
+                qos_policy_group_is_adaptive=qos_policy_group_is_adaptive,
+                space_allocation=space_allocation)
 
             if destination_size != source_size:
 
@@ -688,7 +692,8 @@ class NetAppBlockStorageLibrary(
 
     def _clone_lun(self, name, new_name, space_reserved='true',
                    qos_policy_group_name=None, src_block=0, dest_block=0,
-                   block_count=0, source_snapshot=None, is_snapshot=False):
+                   block_count=0, source_snapshot=None, is_snapshot=False,
+                   space_allocation=None):
         """Clone LUN with the given name to the new name."""
         raise NotImplementedError()
 

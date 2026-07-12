@@ -282,7 +282,8 @@ class NetAppBlockStorageCmodeLibrary(
     def _clone_lun(self, name, new_name, space_reserved=None,
                    qos_policy_group_name=None, src_block=0, dest_block=0,
                    block_count=0, source_snapshot=None, is_snapshot=False,
-                   qos_policy_group_is_adaptive=False):
+                   qos_policy_group_is_adaptive=False,
+                   space_allocation=None):
         """Clone LUN with the given handle to the new name."""
         if not space_reserved:
             space_reserved = self.lun_space_reservation
@@ -298,6 +299,7 @@ class NetAppBlockStorageCmodeLibrary(
                 source_snapshot=source_snapshot,
                 is_snapshot=is_snapshot,
                 qos_policy_group_is_adaptive=qos_policy_group_is_adaptive,
+                space_allocation=space_allocation,
             )
         except netapp_api.NaApiError as e:
             with excutils.save_and_reraise_exception() as exc_context:
@@ -311,6 +313,7 @@ class NetAppBlockStorageCmodeLibrary(
                         is_snapshot=is_snapshot,
                         qos_policy_group_is_adaptive=(
                             qos_policy_group_is_adaptive),
+                        space_allocation=space_allocation,
                     )
                     exc_context.reraise = False
 
@@ -451,7 +454,8 @@ class NetAppBlockStorageCmodeLibrary(
                          qos_policy_group_name=None, src_block=0,
                          dest_block=0, block_count=0,
                          source_snapshot=None, is_snapshot=False,
-                         qos_policy_group_is_adaptive=False):
+                         qos_policy_group_is_adaptive=False,
+                         space_allocation=None):
         """Retry lun clone creation when ONTAP throws device busy error"""
         # timeout and interval are configurable parameters that the user can
         # specify under the backend stanza. If the user does not set these
@@ -474,6 +478,7 @@ class NetAppBlockStorageCmodeLibrary(
                     source_snapshot=source_snapshot,
                     is_snapshot=is_snapshot,
                     qos_policy_group_is_adaptive=qos_policy_group_is_adaptive,
+                    space_allocation=space_allocation,
                 )
                 LOG.info("LUN clone succeeded on attempt %s.", attempt)
                 break
